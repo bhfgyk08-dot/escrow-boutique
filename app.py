@@ -1101,15 +1101,27 @@ async def bot_credit(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def run_bot():
     """Lance le bot Telegram dans un thread séparé (avec sa propre boucle asyncio)."""
-    import asyncio
-    asyncio.set_event_loop(asyncio.new_event_loop())
-    application = Application.builder().token(BOT_TOKEN).build()
-    application.add_handler(CommandHandler("start", bot_start))
-    application.add_handler(CommandHandler("profil", bot_start))
-    application.add_handler(CommandHandler("credit", bot_credit))
-    application.add_handler(CommandHandler("remise", bot_discount))
-    application.add_handler(CallbackQueryHandler(bot_captcha_answer, pattern=r"^cap:"))
-    application.run_polling(allowed_updates=Update.ALL_TYPES, stop_signals=None, drop_pending_updates=True)
+    import asyncio, time
+    delay = 5
+    while True:  # relance automatique si Telegram ne répond pas (réseau, redémarrage...)
+        try:
+            asyncio.set_event_loop(asyncio.new_event_loop())
+            application = (Application.builder().token(BOT_TOKEN)
+                           .connect_timeout(20).read_timeout(30).write_timeout(30).pool_timeout(30)
+                           .get_updates_read_timeout(40).build())
+            application.add_handler(CommandHandler("start", bot_start))
+            application.add_handler(CommandHandler("profil", bot_start))
+            application.add_handler(CommandHandler("credit", bot_credit))
+            application.add_handler(CommandHandler("remise", bot_discount))
+            application.add_handler(CallbackQueryHandler(bot_captcha_answer, pattern=r"^cap:"))
+            logger.info("🤖 Bot en écoute")
+            application.run_polling(allowed_updates=Update.ALL_TYPES, stop_signals=None,
+                                    drop_pending_updates=False, close_loop=True)
+            delay = 5
+        except Exception as e:
+            logger.error(f"Bot arrêté ({e!r}), nouvel essai dans {delay}s")
+        time.sleep(delay)
+        delay = min(delay * 2, 120)
 
 # ─── Démarrage (fonctionne avec gunicorn ET python app.py) ───────
 
