@@ -2,8 +2,8 @@
 Backend Flask pour le Mini App Telegram Boutique Escrow
 - API REST pour le frontend
 - Gestion des utilisateurs, soldes, produits, achats
-- Validation des donnÃ©es Telegram (initData)
-- Bot intÃ©grÃ© pour notifications + commandes admin
+- Validation des données Telegram (initData)
+- Bot intégré pour notifications + commandes admin
 """
 
 import os
@@ -21,13 +21,13 @@ from telegram import Bot, Update, InlineKeyboardButton, InlineKeyboardMarkup, We
 from telegram.ext import Application, CommandHandler, ContextTypes
 import threading
 
-# âââ Configuration âââââââââââââââââââââââââââââââââââââââââââââââ
+# ─── Configuration ───────────────────────────────────────────────
 BOT_TOKEN = os.getenv("BOT_TOKEN", "TON_TOKEN_ICI")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 DB_PATH = os.getenv("DB_PATH", "boutique.db")
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://ton-domaine.com")  # URL publique du Mini App
 SECRET_KEY = os.getenv("SECRET_KEY", "change-moi-en-prod")
-CURRENCY = "â¬"
+CURRENCY = "€"
 PORT = int(os.getenv("PORT", "5000"))
 
 app = Flask(__name__, static_folder="static", template_folder="templates")
@@ -36,9 +36,22 @@ app.secret_key = SECRET_KEY
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-bot = Bot(token=BOT_TOKEN)
+def tg_send(chat_id, text):
+    """Envoie un message Telegram de façon synchrone (utilisable depuis Flask)."""
+    if not BOT_TOKEN:
+        return
+    try:
+        import json as _json, urllib.request
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            data=_json.dumps({"chat_id": chat_id, "text": text}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        urllib.request.urlopen(req, timeout=10).read()
+    except Exception as e:
+        logger.error(f"Notification Telegram échouée ({chat_id}): {e}")
 
-# âââ Base de donnÃ©es âââââââââââââââââââââââââââââââââââââââââââââ
+# ─── Base de données ─────────────────────────────────────────────
 
 def get_db():
     conn = sqlite3.connect(DB_PATH)
@@ -63,7 +76,7 @@ def init_db():
             description TEXT,
             price REAL NOT NULL,
             category TEXT DEFAULT 'general',
-            emoji TEXT DEFAULT 'ð¦',
+            emoji TEXT DEFAULT '📦',
             image_url TEXT,
             active INTEGER DEFAULT 1,
             created_at TEXT DEFAULT (datetime('now'))
@@ -91,12 +104,15 @@ def init_db():
     conn.commit()
     conn.close()
 
-# âââ Validation Telegram âââââââââââââââââââââââââââââââââââââââââ
+# ─── Validation Telegram ─────────────────────────────────────────
 
 def validate_telegram_data(init_data: str) -> dict | None:
-    """Valide les donnÃ©es envoyÃ©es par le Mini App Telegram."""
+    """Valide les données envoyées par le Mini App Telegram."""
     try:
-        parsed = dict(pair.split("=", 1) for pair in unquote(init_data).split("&"))
+        if not init_data:
+            return None
+        from urllib.parse import parse_qsl
+        parsed = dict(parse_qsl(init_data, keep_blank_values=True))
         received_hash = parsed.pop("hash", "")
 
         check_string = "\n".join(
@@ -110,7 +126,7 @@ def validate_telegram_data(init_data: str) -> dict | None:
             secret, check_string.encode(), hashlib.sha256
         ).hexdigest()
 
-        if calculated_hash == received_hash:
+        if received_hash and hmac.compare_digest(calculated_hash, received_hash):
             user_data = json.loads(parsed.get("user", "{}"))
             return user_data
         return None
@@ -119,22 +135,22 @@ def validate_telegram_data(init_data: str) -> dict | None:
         return None
 
 def require_auth(f):
-    """DÃ©corateur pour vÃ©rifier l'authentification Telegram."""
+    """Décorateur pour vérifier l'authentification Telegram."""
     @wraps(f)
     def decorated(*args, **kwargs):
         init_data = request.headers.get("X-Telegram-Init-Data", "")
         user_data = validate_telegram_data(init_data)
 
         if not user_data and app.debug:
-            # Mode de dev : accepter un user_id en header
+            # Mode dev : accepter un user_id en header
             dev_id = request.headers.get("X-Dev-User-Id")
             if dev_id:
                 user_data = {"id": int(dev_id), "username": "dev", "first_name": "Dev"}
 
         if not user_data:
-            return jsonify({"error": "Non autorisÃ©"}), 401
+            return jsonify({"error": "Non autorisé"}), 401
 
-        # CrÃ©er ou mettre Ã  jour l'utilisateur
+        # Créer ou mettre à jour l'utilisateur
         conn = get_db()
         existing = conn.execute(
             "SELECT * FROM users WHERE user_id = ?", (user_data["id"],)
@@ -154,16 +170,16 @@ def require_auth(f):
     return decorated
 
 def require_admin(f):
-    """DÃ©corateur admin."""
+    """Décorateur admin."""
     @wraps(f)
     def decorated(*args, **kwargs):
         user_id = request.tg_user.get("id")
         if user_id not in ADMIN_IDS:
-            return jsonify({"error": "AccÃ¨s refusÃ©"}), 403
+            return jsonify({"error": "Accès refusé"}), 403
         return f(*args, **kwargs)
     return decorated
 
-# âââ Pages âââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+# ─── Pages ───────────────────────────────────────────────────────
 
 @app.route("/")
 def index():
@@ -173,7 +189,7 @@ def index():
 def serve_static(filename):
     return send_from_directory("static", filename)
 
-# âââ API Client ââââââââââââââââââââââââââââââââââââââââââââââââââ
+# ─── API Client ──────────────────────────────────────────────────
 
 @app.route("/api/me")
 @require_auth
@@ -243,7 +259,7 @@ def api_buy(product_id):
         if not stock_item:
             return jsonify({"error": "Rupture de stock"}), 400
 
-        # DÃ©biter
+        # Débiter
         conn.execute(
             "UPDATE users SET balance = balance - ? WHERE user_id = ?",
             (product["price"], user_id)
@@ -293,7 +309,7 @@ def api_transactions():
         "created_at": tx["created_at"]
     } for tx in txs])
 
-# âââ API Admin âââââââââââââââââââââââââââââââââââââââââââââââââââ
+# ─── API Admin ───────────────────────────────────────────────────
 
 @app.route("/api/admin/clients")
 @require_auth
@@ -379,7 +395,7 @@ def api_admin_add_product():
     price = float(data.get("price", 0))
     description = data.get("description", "").strip()
     category = data.get("category", "general").strip()
-    emoji = data.get("emoji", "ð¦").strip()
+    emoji = data.get("emoji", "📦").strip()
 
     if not name or price <= 0:
         return jsonify({"error": "Nom et prix requis"}), 400
@@ -472,149 +488,106 @@ def api_admin_stats():
         } for s in recent_sales]
     })
 
-# âââ Notifications Telegram ââââââââââââââââââââââââââââââââââââââ
+# ─── Notifications Telegram ──────────────────────────────────────
 
 def notify_admin_sale(user, product, new_balance):
     """Notifie l'admin d'une vente."""
     username = user["username"] or user["first_name"]
     text = (
-        f"ð Vente !\n\n"
-        f"ð¤ @{username} (ID: {user['user_id']})\n"
-        f"ð¦ {product['name']}\n"
-        f"ð° {product['price']:.2f}{CURRENCY}\n"
-        f"ð³ Solde client : {new_balance:.2f}{CURRENCY}"
+        f"🔔 Vente !\n\n"
+        f"👤 @{username} (ID: {user['user_id']})\n"
+        f"📦 {product['name']}\n"
+        f"💰 {product['price']:.2f}{CURRENCY}\n"
+        f"💳 Solde client : {new_balance:.2f}{CURRENCY}"
     )
     for admin_id in ADMIN_IDS:
-        try:
-            import asyncio
-            asyncio.get_event_loop().run_until_complete(
-                bot.send_message(chat_id=admin_id, text=text)
-            )
-        except Exception:
-            try:
-                loop = asyncio.new_event_loop()
-                loop.run_until_complete(bot.send_message(chat_id=admin_id, text=text))
-                loop.close()
-            except Exception as e:
-                logger.error(f"Notification admin failed: {e}")
+        tg_send(admin_id, text)
 
 def notify_user_credit(user_id, amount, new_balance):
-    """Notifie un client que son solde a Ã©tÃ© rechargÃ©."""
+    """Notifie un client que son solde a été rechargé."""
     text = (
-        f"ð° Solde rechargÃ© !\n\n"
-        f"â {amount:.2f} {CURRENCY}\n"
-        f"ð³ Nouveau solde : {new_balance:.2f} {CURRENCY}\n\n"
-        f"ð Ouvre la boutique pour acheter !"
+        f"💰 Solde rechargé !\n\n"
+        f"➕ {amount:.2f} {CURRENCY}\n"
+        f"💳 Nouveau solde : {new_balance:.2f} {CURRENCY}\n\n"
+        f"🛒 Ouvre la boutique pour acheter !"
     )
-    try:
-        import asyncio
-        asyncio.get_event_loop().run_until_complete(
-            bot.send_message(chat_id=user_id, text=text)
-        )
-    except Exception:
-        try:
-            loop = asyncio.new_event_loop()
-            loop.run_until_complete(bot.send_message(chat_id=user_id, text=text))
-            loop.close()
-        except Exception as e:
-            logger.error(f"Notification user failed: {e}")
+    tg_send(user_id, text)
 
-# âââ Bot Telegram (commandes admin rapides) ââââââââââââââââââââââ
+# ─── Bot Telegram (commandes admin rapides) ──────────────────────
 
 async def bot_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [[InlineKeyboardButton(
-        "ðª Ouvrir la Boutique",
+        "🏪 Ouvrir la Boutique",
         web_app=WebAppInfo(url=WEBAPP_URL)
     )]]
     await update.message.reply_text(
-        f"ð Bienvenue !\n\nClique ci-dessous pour ouvrir la boutique :",
+        f"👋 Bienvenue !\n\nClique ci-dessous pour ouvrir la boutique :",
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
 
 async def bot_credit(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message.from_user.id not in ADMIN_IDS:
-        await update.message.reply_text("â AccÃ¨s refusÃ©.")
+    if update.effective_user.id not in ADMIN_IDS:
         return
-
     args = context.args
     if len(args) < 2:
-        await update.message.reply_text(
-            "Usage : /credit <user_id> <montant>\nEx: /credit 123456789 10.00"
-        )
+        await update.message.reply_text("Usage : /credit @user montant")
         return
-
+    username = args[0].lstrip("@")
     try:
-        user_id = int(args[0])
         amount = float(args[1])
-
-        if amount <= 0:
-            await update.message.reply_text("â Montant invalide.")
-            return
-
-        conn = get_db()
-        user = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
-
-        if not user:
-            await update.message.reply_text("â Utilisateur introuvable.")
-            conn.close()
-            return
-
-        conn.execute(
-            "UPDATE users SET balance = balance + ? WHERE user_id = ?",
-            (amount, user_id)
-        )
-        conn.execute(
-            "INSERT INTO transactions (user_id, type, amount, description) VALUES (?, 'credit', ?, ?)",
-            (user_id, amount, "Rechargement via bot admin")
-        )
-        conn.commit()
-        new_balance = user["balance"] + amount
+    except ValueError:
+        await update.message.reply_text("❌ Montant invalide")
+        return
+    conn = get_db()
+    user = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+    if not user:
+        await update.message.reply_text(f"❌ @{username} introuvable")
         conn.close()
-
-        # Notifier le client
-        notify_user_credit(user_id, amount, new_balance)
-
-        username = user["username"] or user["first_name"]
-        await update.message.reply_text(
-            f"â CrÃ©dit accordÃ© !\n\n"
-            f"ð¤ @{username} (ID: {user_id})\n"
-            f"ð° +{amount:.2f} {CURRENCY}\n"
-            f"ð³ Nouveau solde : {new_balance:.2f} {CURRENCY}"
+        return
+    conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user["user_id"]))
+    conn.execute(
+        "INSERT INTO transactions (user_id, type, amount, description) VALUES (?, 'credit', ?, ?)",
+        (user["user_id"], amount, "Rechargement par admin")
+    )
+    conn.commit()
+    new_balance = user["balance"] + amount
+    conn.close()
+    await update.message.reply_text(f"✅ +{amount:.2f}{CURRENCY} → @{username}\nSolde : {new_balance:.2f}{CURRENCY}")
+    try:
+        await context.bot.send_message(
+            chat_id=user["user_id"],
+            text=f"💰 +{amount:.2f}{CURRENCY} rechargé !\nSolde : {new_balance:.2f}{CURRENCY}"
         )
-
-    except (ValueError, IndexError):
-        await update.message.reply_text(
-            "â Format invalide.\nEx: /credit 123456789 10.00"
-        )
+    except Exception:
+        pass
 
 def run_bot():
-    """Lance le bot en arriÃ¨re-plan."""
-    app_bot = ApplicationBuilder().token(BOT_TOKEN).build()
-    app_bot.add_handler(CommandHandler("start", bot_start))
-    app_bot.add_handler(CommandHandler("credit", bot_credit))
-
+    """Lance le bot Telegram dans un thread séparé (avec sa propre boucle asyncio)."""
     import asyncio
-    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(asyncio.new_event_loop())
+    application = Application.builder().token(BOT_TOKEN).build()
+    application.add_handler(CommandHandler("start", bot_start))
+    application.add_handler(CommandHandler("credit", bot_credit))
+    application.run_polling(allowed_updates=Update.ALL_TYPES, stop_signals=None, drop_pending_updates=True)
 
-    async def _run():
-        await app_bot.initialize()
-        await app_bot.start()
-        await app_bot.updater.start_polling(drop_pending_updates=True)
-        logger.info("Bot Telegram dÃ©marrÃ©")
-        # Garder le bot en vie
-        while True:
-            await asyncio.sleep(3600)
+# ─── Démarrage (fonctionne avec gunicorn ET python app.py) ───────
 
-    def _run_in_thread():
-        asyncio.set_event_loop(loop)
-        loop.run_until_complete(_run())
+_started = False
 
-    thread = threading.Thread(target=_run_in_thread, daemon=True)
-    thread.start()
-    logger.info("Thread bot lancÃ©")
+def start_background():
+    global _started
+    if _started:
+        return
+    _started = True
+    init_db()
+    if BOT_TOKEN:
+        threading.Thread(target=run_bot, daemon=True).start()
+        logger.info("🤖 Bot Telegram démarré")
+    else:
+        logger.warning("BOT_TOKEN absent : bot non démarré")
 
-# âââ Lancement ââââââââââââââââââââââââââââââââââââââââââââââââ
+start_background()
 
 if __name__ == "__main__":
-    run_bot()
+    logger.info(f"🌐 Serveur web sur le port {PORT}")
     app.run(host="0.0.0.0", port=PORT, debug=False)
