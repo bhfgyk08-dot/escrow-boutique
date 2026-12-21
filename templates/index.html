@@ -7,16 +7,17 @@
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <style>
         :root {
-            --bg: var(--tg-theme-bg-color, #1a1a2e);
-            --text: var(--tg-theme-text-color, #eee);
-            --hint: var(--tg-theme-hint-color, #999);
-            --link: var(--tg-theme-link-color, #64b5f6);
-            --btn: var(--tg-theme-button-color, #6c63ff);
-            --btn-text: var(--tg-theme-button-text-color, #fff);
-            --secondary-bg: var(--tg-theme-secondary-bg-color, #16213e);
-            --section-bg: var(--tg-theme-section-bg-color, #1f2940);
-            --accent: #6c63ff;
-            --green: #4caf50;
+            /* Thème sombre « néon vert » fixe (indépendant du thème Telegram) */
+            --bg: #07090a;
+            --text: #e6ffe9;
+            --hint: #6f8f76;
+            --link: #39ff88;
+            --btn: #19e36b;
+            --btn-text: #031a0b;
+            --secondary-bg: #0d1210;
+            --section-bg: #111a15;
+            --accent: #19e36b;
+            --green: #19e36b;
             --red: #ef5350;
             --orange: #ff9800;
             --radius: 14px;
@@ -40,18 +41,47 @@
 
         /* ─── Header ─── */
         .header {
-            background: linear-gradient(135deg, var(--accent), #8b5cf6);
+            background: radial-gradient(circle at 50% 0%, #0f3a22 0%, #07090a 75%);
+            border-bottom: 1px solid rgba(25,227,107,0.25);
             padding: 24px 20px 20px;
             text-align: center;
         }
+        .header h1 { color: var(--accent); text-shadow: 0 0 12px rgba(25,227,107,0.6); letter-spacing: 1px; }
+        .profile-line { display: flex; justify-content: center; gap: 14px; font-size: 12px; color: var(--hint); margin-top: 6px; }
+        .profile-line b { color: var(--text); }
+        .price-old { text-decoration: line-through; color: var(--hint); font-size: 12px; margin-right: 4px; font-weight: 400; }
+        .deal-card { background: var(--section-bg); border: 1px solid rgba(25,227,107,0.15); border-radius: var(--radius); padding: 14px; margin-bottom: 10px; cursor: pointer; }
+        .deal-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+        .deal-title { font-weight: 700; font-size: 15px; }
+        .deal-amount { font-weight: 800; color: var(--accent); white-space: nowrap; }
+        .deal-meta { font-size: 12px; color: var(--hint); margin-top: 6px; }
+        .badge { display: inline-block; font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 20px; margin-top: 8px; }
+        .b-wait { background: rgba(255,152,0,0.15); color: #ffb74d; }
+        .b-held { background: rgba(25,227,107,0.15); color: var(--accent); }
+        .b-dispute { background: rgba(239,83,80,0.18); color: #ff8a80; }
+        .b-done { background: rgba(100,181,246,0.15); color: #90caf9; }
+        .b-off { background: rgba(255,255,255,0.08); color: var(--hint); }
+        .action-hint { background: rgba(25,227,107,0.08); border-left: 3px solid var(--accent); padding: 10px 12px; border-radius: 8px; font-size: 13px; margin: 12px 0; text-align: left; }
+        .btn-row { display: flex; gap: 8px; margin-top: 8px; }
+        .btn-row button { flex: 1; }
+        .btn-secondary { background: #1e2a24 !important; color: var(--text) !important; }
+        .btn-danger { background: var(--red) !important; color: #fff !important; }
+        .role-switch { display: flex; gap: 8px; margin-bottom: 14px; }
+        .role-switch button { flex: 1; padding: 12px; border-radius: 12px; border: 1px solid rgba(25,227,107,0.3); background: transparent; color: var(--text); font-weight: 600; cursor: pointer; }
+        .role-switch button.on { background: var(--accent); color: var(--btn-text); }
+        .steps { font-size: 13px; color: var(--hint); line-height: 1.7; padding: 4px 2px 12px; }
+        .verify-screen { text-align: center; padding: 60px 24px; }
+        .verify-screen .big { font-size: 56px; margin-bottom: 16px; }
+        .btn-discount { background: #1e2a24 !important; color: var(--accent) !important; margin-left: 4px; }
         .header h1 {
             font-size: 20px;
             font-weight: 700;
             margin-bottom: 4px;
         }
         .balance-card {
-            background: rgba(255,255,255,0.15);
-            backdrop-filter: blur(10px);
+            background: rgba(25,227,107,0.06);
+            border: 1px solid rgba(25,227,107,0.3);
+            box-shadow: 0 0 18px rgba(25,227,107,0.12);
             border-radius: var(--radius);
             padding: 16px;
             margin-top: 12px;
@@ -544,10 +574,11 @@
 
 <!-- Header -->
 <div class="header" id="header">
-    <h1>🏪 Boutique Escrow</h1>
+    <h1 id="shop-name">🏪 Escrow Boutique</h1>
     <div class="balance-card">
         <div class="balance-label">Ton solde</div>
         <div class="balance-amount" id="balance-display">--</div>
+        <div class="profile-line"><span>🆔 <b id="pf-id">-</b></span><span>🤝 Escrows terminés <b id="pf-deals">0</b></span></div>
         <div class="balance-actions">
             <button class="btn-recharge" onclick="showPage('recharge')">💳 Recharger</button>
             <button class="btn-history" onclick="showPage('history')">📜 Historique</button>
@@ -555,8 +586,16 @@
     </div>
 </div>
 
-<!-- Page: Boutique -->
-<div class="page active" id="page-shop">
+<!-- Page: Escrow -->
+<div class="page active" id="page-escrow">
+    <button class="btn-buy" onclick="openNewDeal()">➕ Nouvelle transaction escrow</button>
+    <div class="steps">🔒 <b>Comment ça marche :</b> crée la transaction avec le @ de l'autre personne → elle accepte → l'acheteur paie (l'argent est bloqué) → le vendeur livre → l'acheteur confirme et le vendeur reçoit l'argent. En cas de problème, un litige est tranché par l'admin.</div>
+    <div class="section-title">🤝 Mes transactions</div>
+    <div id="deal-list"><div class="loading"><div class="spinner"></div>Chargement...</div></div>
+</div>
+
+<!-- Page: Boutique (désactivée) -->
+<div class="page" id="page-shop" style="display:none">
     <div class="section-title">🛍️ Produits disponibles</div>
     <div class="product-grid" id="product-grid">
         <div class="loading"><div class="spinner"></div>Chargement...</div>
@@ -586,6 +625,17 @@
         <h3>📩 Contact</h3>
         <p>Envoie un message à l'admin sur Telegram avec ta preuve de paiement. Il rechargera ton solde rapidement.</p>
     </div>
+
+    <div class="section-title" style="margin-top:22px">💸 Retirer mon argent</div>
+    <div class="admin-card">
+        <div class="input-group"><label>Montant</label><input type="number" id="wd-amount" min="0" step="0.01" placeholder="0.00"></div>
+        <div class="input-group"><label>Méthode</label>
+            <select id="wd-method"><option>USDT TRC20</option><option>USDT ERC20</option><option>USDT BEP20</option><option>Autre</option></select></div>
+        <div class="input-group"><label>Adresse / coordonnées de réception</label><input type="text" id="wd-address" placeholder="Ton adresse USDT"></div>
+        <button class="btn-admin" onclick="requestWithdraw()">💸 Demander le retrait</button>
+        <div class="deal-meta" id="wd-min"></div>
+    </div>
+    <div id="wd-list"></div>
 </div>
 
 <!-- Page: Admin -->
@@ -594,11 +644,15 @@
 
     <!-- Stats -->
     <div class="stat-grid" id="admin-stats">
-        <div class="stat-box"><div class="stat-value" id="stat-users">-</div><div class="stat-label">Clients</div></div>
-        <div class="stat-box"><div class="stat-value" id="stat-sales">-</div><div class="stat-label">Ventes</div></div>
-        <div class="stat-box"><div class="stat-value" id="stat-revenue">-</div><div class="stat-label">Revenus</div></div>
-        <div class="stat-box"><div class="stat-value" id="stat-balance">-</div><div class="stat-label">Soldes totaux</div></div>
+        <div class="stat-box"><div class="stat-value" id="stat-users">-</div><div class="stat-label">Utilisateurs</div></div>
+        <div class="stat-box"><div class="stat-value" id="stat-held">-</div><div class="stat-label">Bloqué en escrow</div></div>
+        <div class="stat-box"><div class="stat-value" id="stat-done">-</div><div class="stat-label">Escrows terminés</div></div>
+        <div class="stat-box"><div class="stat-value" id="stat-fees">-</div><div class="stat-label">Commissions</div></div>
     </div>
+
+    <div class="admin-card"><h3>⚖️ Litiges <span id="disp-count"></span></h3><div id="admin-disputes"></div></div>
+    <div class="admin-card"><h3>💸 Retraits à payer <span id="wd-count"></span></h3><div id="admin-withdrawals"></div></div>
+    <div class="admin-card"><h3>🔒 Transactions en cours</h3><div id="admin-active"></div></div>
 
     <!-- Recharger un client -->
     <div class="admin-card">
@@ -608,21 +662,21 @@
             <select id="credit-user-select"><option value="">Chargement...</option></select>
         </div>
         <div class="input-group">
-            <label>Montant (€)</label>
+            <label>Montant</label>
             <input type="number" id="credit-amount" placeholder="50" min="0.01" step="0.01">
         </div>
         <button class="btn-admin" onclick="creditUser()">✅ Recharger</button>
     </div>
 
     <!-- Ajouter un produit -->
-    <div class="admin-card">
+    <div class="admin-card" style="display:none">
         <h3>📦 Ajouter un produit</h3>
         <div class="input-group">
             <label>Nom</label>
             <input type="text" id="prod-name" placeholder="Compte Netflix">
         </div>
         <div class="input-group">
-            <label>Prix (€)</label>
+            <label>Prix</label>
             <input type="number" id="prod-price" placeholder="5.00" min="0.01" step="0.01">
         </div>
         <div class="input-group">
@@ -637,7 +691,7 @@
     </div>
 
     <!-- Liste des produits admin -->
-    <div class="admin-card">
+    <div class="admin-card" style="display:none">
         <h3>📋 Produits</h3>
         <div id="admin-product-list"></div>
     </div>
@@ -659,11 +713,11 @@
 
 <!-- Navigation -->
 <div class="nav">
-    <div class="nav-item active" onclick="showPage('shop')" data-page="shop">
-        <span class="nav-icon">🏪</span>Boutique
+    <div class="nav-item active" onclick="showPage('escrow')" data-page="escrow">
+        <span class="nav-icon">🔒</span>Escrow
     </div>
     <div class="nav-item" onclick="showPage('recharge')" data-page="recharge">
-        <span class="nav-icon">💳</span>Recharger
+        <span class="nav-icon">👛</span>Portefeuille
     </div>
     <div class="nav-item" onclick="showPage('history')" data-page="history">
         <span class="nav-icon">📜</span>Historique
@@ -681,7 +735,7 @@
         tg.enableClosingConfirmation();
     }
 
-    const CURRENCY = '€';
+    let CURRENCY = '$';
     let currentUser = null;
     let products = [];
 
@@ -689,14 +743,30 @@
     async function init() {
         try {
             currentUser = await api('/api/me');
+            CURRENCY = currentUser.currency || CURRENCY;
+            document.getElementById('shop-name').textContent = '🏪 ' + (currentUser.shop_name || 'Boutique');
+            document.getElementById('pf-id').textContent = currentUser.user_id;
+            document.getElementById('pf-deals').textContent = currentUser.deals;
             updateBalance(currentUser.balance);
+            const sup = currentUser.links?.support;
+            if (sup) {
+                document.getElementById('page-recharge').insertAdjacentHTML('beforeend',
+                    `<button class="btn-admin" style="margin-top:12px" onclick="openLink('${esc(sup)}')">🆘 Contacter le support</button>`);
+            }
             if (currentUser.is_admin) {
                 document.getElementById('nav-admin').style.display = '';
                 loadAdminData();
             }
-            loadProducts();
+            loadDeals();
         } catch (e) {
             console.error('Init error:', e);
+            if (e && e.error === 'verify') {
+                document.body.innerHTML = `<div class="verify-screen"><div class="big">🤖</div>
+                    <h2 style="color:var(--accent)">Vérification requise</h2>
+                    <p style="color:var(--hint);margin-top:10px">${esc(e.message)}</p>
+                    <button class="btn-admin" style="margin-top:24px" onclick="tg ? tg.close() : null">Retour au bot</button></div>`;
+                return;
+            }
             showToast('Erreur de connexion', 'error');
         }
     }
@@ -713,6 +783,17 @@
         return data;
     }
 
+    function openLink(u) {
+        if (tg && /^https:\/\/t\.me\//.test(u)) tg.openTelegramLink(u);
+        else if (tg) tg.openLink(u); else window.open(u, '_blank');
+    }
+
+    function priceHtml(p) {
+        return p.final_price < p.price
+            ? `<span class="price-old">${p.price.toFixed(2)}</span>${p.final_price.toFixed(2)}${CURRENCY}`
+            : `${p.price.toFixed(2)}${CURRENCY}`;
+    }
+
     // ─── Balance ───
     function updateBalance(amount) {
         document.getElementById('balance-display').textContent =
@@ -727,6 +808,8 @@
         document.querySelector(`[data-page="${page}"]`)?.classList.add('active');
 
         if (page === 'history') loadTransactions();
+        if (page === 'escrow') loadDeals();
+        if (page === 'recharge') loadWithdrawals();
         if (page === 'admin' && currentUser?.is_admin) loadAdminData();
 
         // Montrer/cacher le header
@@ -755,7 +838,7 @@
             <div class="product-card" onclick="openProduct(${p.id})">
                 <div class="product-emoji">${p.emoji || '📦'}</div>
                 <div class="product-name">${esc(p.name)}</div>
-                <div class="product-price">${p.price.toFixed(2)}${CURRENCY}</div>
+                <div class="product-price">${priceHtml(p)}</div>
                 <div class="product-stock ${p.stock > 0 ? 'stock-available' : 'stock-empty'}">
                     ${p.stock > 0 ? p.stock + ' dispo' : 'Rupture'}
                 </div>
@@ -767,7 +850,7 @@
         const p = products.find(x => x.id === id);
         if (!p) return;
 
-        const canBuy = p.stock > 0 && currentUser.balance >= p.price;
+        const canBuy = p.stock > 0 && currentUser.balance >= p.final_price;
         const modal = document.getElementById('modal-content');
         modal.innerHTML = `
             <div class="modal-handle"></div>
@@ -777,7 +860,7 @@
             <div class="modal-info">
                 <div class="modal-info-item">
                     <div class="modal-info-label">Prix</div>
-                    <div class="modal-info-value">${p.price.toFixed(2)}${CURRENCY}</div>
+                    <div class="modal-info-value">${priceHtml(p)}</div>
                 </div>
                 <div class="modal-info-item">
                     <div class="modal-info-label">Stock</div>
@@ -790,9 +873,9 @@
             </div>
             ${p.stock === 0
                 ? '<button class="btn-buy" disabled>Rupture de stock</button>'
-                : currentUser.balance < p.price
-                    ? '<button class="btn-buy" disabled>Solde insuffisant (il manque ' + (p.price - currentUser.balance).toFixed(2) + CURRENCY + ')</button>'
-                    : '<button class="btn-buy" onclick="buyProduct(' + p.id + ', this)">🛒 Acheter ' + p.price.toFixed(2) + CURRENCY + '</button>'
+                : currentUser.balance < p.final_price
+                    ? '<button class="btn-buy" disabled>Solde insuffisant (il manque ' + (p.final_price - currentUser.balance).toFixed(2) + CURRENCY + ')</button>'
+                    : '<button class="btn-buy" onclick="buyProduct(' + p.id + ', this)">🛒 Acheter ' + p.final_price.toFixed(2) + CURRENCY + '</button>'
             }
             <button class="btn-close-modal" onclick="closeModal()">Fermer</button>
         `;
@@ -807,6 +890,7 @@
             const result = await api('/api/buy/' + id, { method: 'POST' });
 
             currentUser.balance = result.new_balance;
+            currentUser.purchases = (currentUser.purchases || 0) + 1;
             updateBalance(result.new_balance);
 
             const modal = document.getElementById('modal-content');
@@ -874,7 +958,7 @@
                 const isCredit = tx.amount > 0;
                 return `
                     <li class="tx-item ${isCredit ? 'tx-credit' : 'tx-debit'}">
-                        <div class="tx-icon">${isCredit ? '💰' : '🛒'}</div>
+                        <div class="tx-icon">${tx.type === 'escrow_bloque' ? '🔒' : tx.type === 'retrait' ? '💸' : isCredit ? '💰' : '🛒'}</div>
                         <div class="tx-details">
                             <div class="tx-desc">${esc(tx.description)}</div>
                             <div class="tx-date">${formatDate(tx.created_at)}</div>
@@ -900,9 +984,10 @@
             ]);
 
             document.getElementById('stat-users').textContent = stats.total_users;
-            document.getElementById('stat-sales').textContent = stats.total_sales_count;
-            document.getElementById('stat-revenue').textContent = stats.total_sales_amount.toFixed(0) + CURRENCY;
-            document.getElementById('stat-balance').textContent = stats.total_balance.toFixed(0) + CURRENCY;
+            document.getElementById('stat-held').textContent = stats.escrow_held_amount.toFixed(0) + CURRENCY;
+            document.getElementById('stat-done').textContent = stats.escrow_done_count;
+            document.getElementById('stat-fees').textContent = stats.escrow_fees.toFixed(2) + CURRENCY;
+            loadAdminEscrow();
 
             // Select clients
             const select = document.getElementById('credit-user-select');
@@ -917,9 +1002,10 @@
                     <div class="client-row">
                         <div class="client-info">
                             <div class="client-name">@${esc(c.username || c.first_name)}</div>
-                            <div class="client-id">ID: ${c.user_id}</div>
+                            <div class="client-id">ID: ${c.user_id}${c.discount ? ' · remise ' + c.discount + ' %' : ''}${c.verified ? '' : ' · non vérifié'}</div>
                         </div>
                         <div class="client-balance">${c.balance.toFixed(2)}${CURRENCY}</div>
+                        <button class="btn-quick-credit btn-discount" onclick="setDiscount(${c.user_id}, ${c.discount || 0})">%</button>
                     </div>
                 `).join('')
                 : '<div class="empty-state">Aucun client</div>';
@@ -943,6 +1029,29 @@
         } catch (e) {
             console.error('Admin load error:', e);
         }
+    }
+
+    function setDiscount(userId, current) {
+        document.getElementById('modal-content').innerHTML = `
+            <div class="modal-handle"></div>
+            <div class="modal-title">🏷 Remise personnelle</div>
+            <div class="input-group" style="margin-top:16px">
+                <label>Pourcentage (0 à 100)</label>
+                <input type="number" id="disc-input" min="0" max="100" step="1" value="${current}">
+            </div>
+            <button class="btn-buy" onclick="saveDiscount(${userId})">Enregistrer</button>
+            <button class="btn-close-modal" onclick="closeModal()">Annuler</button>`;
+        document.getElementById('product-modal').classList.add('show');
+    }
+
+    async function saveDiscount(userId) {
+        const v = parseFloat(document.getElementById('disc-input').value);
+        try {
+            await api('/api/admin/discount', { method: 'POST', body: JSON.stringify({ user_id: userId, discount: v }) });
+            showToast('✅ Remise enregistrée', 'success');
+            closeModal();
+            loadAdminData();
+        } catch (e) { showToast(e.error || 'Erreur', 'error'); }
     }
 
     async function creditUser() {
@@ -1055,6 +1164,295 @@
         t.textContent = msg;
         t.className = 'toast show ' + type;
         setTimeout(() => t.classList.remove('show'), 3000);
+    }
+
+    // ─── Escrow ───
+    let deals = [];
+    let feePercent = 0;
+    let newRole = 'acheteur';
+    const BADGE = { attente_acceptation: 'b-wait', attente_paiement: 'b-wait', paye: 'b-held', livre: 'b-held',
+                    litige: 'b-dispute', termine: 'b-done', rembourse: 'b-off', annule: 'b-off' };
+    const money = v => Number(v).toFixed(2) + ' ' + CURRENCY;
+
+    function showModal(html) {
+        document.getElementById('modal-content').innerHTML = '<div class="modal-handle"></div>' + html;
+        document.getElementById('product-modal').classList.add('show');
+    }
+
+    function askConfirm(msg) {
+        return new Promise(res => {
+            if (tg?.showConfirm) { try { tg.showConfirm(msg, ok => res(ok)); return; } catch (e) {} }
+            res(window.confirm(msg));
+        });
+    }
+
+    function myTurn(d) {
+        return (d.status === 'attente_acceptation' && !d.creator_is_me) ||
+               (d.status === 'attente_paiement' && d.role === 'acheteur') ||
+               (d.status === 'paye' && d.role === 'vendeur') ||
+               (d.status === 'livre' && d.role === 'acheteur');
+    }
+
+    async function loadDeals() {
+        const box = document.getElementById('deal-list');
+        try {
+            const r = await api('/api/deals');
+            deals = r.deals; feePercent = r.fee_percent;
+            if (!deals.length) {
+                box.innerHTML = '<div class="empty-state"><div class="empty-icon">🤝</div>Aucune transaction pour l\'instant.<br>Crée ta première avec le bouton ci-dessus.</div>';
+                return;
+            }
+            box.innerHTML = deals.map(d => `
+                <div class="deal-card" onclick="openDeal(${d.id})">
+                    <div class="deal-top"><div class="deal-title">#${d.id} · ${esc(d.title)}</div><div class="deal-amount">${money(d.amount)}</div></div>
+                    <div class="deal-meta">Tu es <b>${d.role}</b> · avec ${esc(d.role === 'acheteur' ? d.seller : d.buyer)}</div>
+                    <span class="badge ${BADGE[d.status] || 'b-off'}">${esc(d.status_label)}</span>
+                    ${myTurn(d) ? '<span class="badge b-dispute" style="margin-left:6px">👉 À toi d\'agir</span>' : ''}
+                </div>`).join('');
+        } catch (e) {
+            box.innerHTML = '<div class="empty-state">Erreur de chargement</div>';
+        }
+    }
+
+    function openNewDeal() {
+        showModal(`
+            <div class="modal-title">➕ Nouvelle transaction</div>
+            <div class="modal-desc">L'argent de l'acheteur restera bloqué jusqu'à ce qu'il confirme la réception.</div>
+            <div class="role-switch">
+                <button id="role-a" class="${newRole === 'acheteur' ? 'on' : ''}" onclick="pickRole('acheteur')">🛒 J'achète</button>
+                <button id="role-v" class="${newRole === 'vendeur' ? 'on' : ''}" onclick="pickRole('vendeur')">📦 Je vends</button>
+            </div>
+            <div class="input-group"><label id="cp-label">@ du vendeur</label><input type="text" id="nd-cp" placeholder="@pseudo"></div>
+            <div class="input-group"><label>Objet de la transaction</label><input type="text" id="nd-title" maxlength="120" placeholder="Ex : compte Netflix 1 an"></div>
+            <div class="input-group"><label>Conditions / détails (optionnel)</label><textarea id="nd-desc" maxlength="1000" placeholder="Ce qui doit être livré, délai..."></textarea></div>
+            <div class="input-group"><label>Montant (${CURRENCY})</label><input type="number" id="nd-amount" min="0.01" step="0.01" placeholder="0.00" oninput="feePreview()"></div>
+            <div class="deal-meta" id="nd-fee">${feePercent ? 'Commission escrow : ' + feePercent + ' % (payée par le vendeur)' : 'Aucune commission'}</div>
+            <button class="btn-buy" style="margin-top:14px" onclick="submitDeal(this)">Créer la transaction</button>
+            <button class="btn-close-modal" onclick="closeModal()">Annuler</button>`);
+        pickRole(newRole);
+    }
+
+    function pickRole(r) {
+        newRole = r;
+        document.getElementById('role-a').classList.toggle('on', r === 'acheteur');
+        document.getElementById('role-v').classList.toggle('on', r === 'vendeur');
+        document.getElementById('cp-label').textContent = r === 'acheteur' ? '@ du vendeur' : '@ de l\'acheteur';
+    }
+
+    function feePreview() {
+        const a = parseFloat(document.getElementById('nd-amount').value) || 0;
+        if (!feePercent) return;
+        const fee = a * feePercent / 100;
+        document.getElementById('nd-fee').textContent =
+            `Commission ${feePercent} % : ${money(fee)} · le vendeur recevra ${money(a - fee)}`;
+    }
+
+    async function submitDeal(btn) {
+        btn.disabled = true;
+        try {
+            const d = await api('/api/deals', { method: 'POST', body: JSON.stringify({
+                role: newRole,
+                counterparty: document.getElementById('nd-cp').value,
+                title: document.getElementById('nd-title').value,
+                description: document.getElementById('nd-desc').value,
+                amount: document.getElementById('nd-amount').value,
+            }) });
+            showToast('✅ Transaction créée, l\'autre personne a été prévenue', 'success');
+            await loadDeals();
+            openDeal(d.id);
+        } catch (e) {
+            showToast(e.error || 'Erreur', 'error');
+            btn.disabled = false;
+        }
+    }
+
+    function openDeal(id) {
+        const d = deals.find(x => x.id === id);
+        if (!d) return;
+        const other = d.role === 'acheteur' ? d.seller : d.buyer;
+        let hint = '', btns = '';
+        const B = (label, action, cls = '') => `<button class="btn-buy ${cls}" onclick="dealAction(${d.id}, '${action}', this)">${label}</button>`;
+        switch (d.status) {
+            case 'attente_acceptation':
+                if (d.creator_is_me) { hint = `⏳ En attente que ${esc(other)} accepte.`; btns = B('Annuler la transaction', 'cancel', 'btn-secondary'); }
+                else { hint = `${esc(other)} te propose cette transaction. Vérifie les conditions avant d'accepter.`;
+                       btns = `<div class="btn-row">${B('✅ Accepter', 'accept')}${B('❌ Refuser', 'cancel', 'btn-secondary')}</div>`; }
+                break;
+            case 'attente_paiement':
+                if (d.role === 'acheteur') {
+                    const ok = currentUser.balance >= d.amount;
+                    hint = ok ? `💳 Paie ${money(d.amount)} : l'argent sera bloqué et le vendeur ne le recevra qu'après ta confirmation.`
+                              : `💳 Solde insuffisant : il te manque ${money(d.amount - currentUser.balance)}. Recharge ton portefeuille.`;
+                    btns = (ok ? B('🔒 Payer ' + money(d.amount), 'pay')
+                               : `<button class="btn-buy" onclick="closeModal(); showPage('recharge')">👛 Recharger mon portefeuille</button>`)
+                           + B('Annuler', 'cancel', 'btn-secondary');
+                } else { hint = `⏳ En attente du paiement de ${esc(other)}. Ne livre rien avant que l'argent soit bloqué.`; btns = B('Annuler la transaction', 'cancel', 'btn-secondary'); }
+                break;
+            case 'paye':
+            case 'livre':
+                if (d.role === 'vendeur') {
+                    hint = d.status === 'paye' ? `🔒 ${money(d.amount)} sont bloqués. Livre maintenant puis marque « J'ai livré ».`
+                                              : `📦 Livraison signalée. En attente de la confirmation de ${esc(other)}.`;
+                    btns = (d.status === 'paye' ? B('📦 J\'ai livré', 'delivered') : '')
+                         + `<div class="btn-row">${B('↩️ Rembourser', 'refund', 'btn-secondary')}${B('⚖️ Litige', 'dispute', 'btn-danger')}</div>`;
+                } else {
+                    hint = d.status === 'livre' ? `📦 Le vendeur dit avoir livré. Vérifie bien avant de confirmer : l'argent lui sera versé.`
+                                               : `🔒 Ton argent est bloqué en sécurité. Confirme seulement quand tu as bien reçu.`;
+                    btns = B('✅ J\'ai bien reçu — libérer l\'argent', 'confirm') + B('⚖️ Ouvrir un litige', 'dispute', 'btn-danger');
+                }
+                break;
+            case 'litige':
+                hint = `⚖️ Litige en cours, l'administrateur va trancher.<br>Motif : ${esc(d.dispute_reason || '')}`;
+                break;
+            default:
+                hint = d.status === 'termine' ? `✅ Terminée : le vendeur a reçu ${money(d.seller_gets)}.`
+                     : d.status === 'rembourse' ? `↩️ L'acheteur a été remboursé.` : `Transaction annulée.`;
+        }
+        showModal(`
+            <div class="modal-title">#${d.id} · ${esc(d.title)}</div>
+            <div class="modal-desc">${esc(d.description || 'Pas de détails')}</div>
+            <div class="modal-info">
+                <div class="modal-info-item"><div class="modal-info-label">Montant</div><div class="modal-info-value">${money(d.amount)}</div></div>
+                <div class="modal-info-item"><div class="modal-info-label">Acheteur</div><div class="modal-info-value">${esc(d.buyer)}</div></div>
+                <div class="modal-info-item"><div class="modal-info-label">Vendeur</div><div class="modal-info-value">${esc(d.seller)}</div></div>
+            </div>
+            ${d.fee ? `<div class="deal-meta">Commission ${d.fee_percent} % : ${money(d.fee)} · le vendeur reçoit ${money(d.seller_gets)}</div>` : ''}
+            <span class="badge ${BADGE[d.status] || 'b-off'}">${esc(d.status_label)}</span>
+            <div class="action-hint">${hint}</div>
+            ${btns}
+            <button class="btn-close-modal" onclick="closeModal()">Fermer</button>`);
+    }
+
+    const CONFIRM_MSG = {
+        pay: 'Payer et bloquer cet argent en escrow ?',
+        confirm: 'Confirmer la réception ? L\'argent sera versé au vendeur, c\'est définitif.',
+        refund: 'Rembourser l\'acheteur et annuler la transaction ?',
+        cancel: 'Annuler cette transaction ?',
+        delivered: 'Confirmer que tu as livré ?',
+    };
+
+    async function dealAction(id, action, btn) {
+        let extra = {};
+        if (action === 'dispute') {
+            showModal(`
+                <div class="modal-title">⚖️ Ouvrir un litige</div>
+                <div class="modal-desc">L'argent reste bloqué et l'administrateur décidera à qui il revient.</div>
+                <div class="input-group"><label>Explique le problème</label><textarea id="disp-reason" maxlength="500"></textarea></div>
+                <button class="btn-buy btn-danger" onclick="sendDispute(${id}, this)">Ouvrir le litige</button>
+                <button class="btn-close-modal" onclick="openDeal(${id})">Retour</button>`);
+            return;
+        }
+        if (CONFIRM_MSG[action] && !(await askConfirm(CONFIRM_MSG[action]))) return;
+        await runDealAction(id, action, extra, btn);
+    }
+
+    function sendDispute(id, btn) {
+        const reason = document.getElementById('disp-reason').value.trim();
+        if (!reason) { showToast('Explique le problème', 'error'); return; }
+        runDealAction(id, 'dispute', { reason }, btn);
+    }
+
+    async function runDealAction(id, action, extra, btn) {
+        if (btn) btn.disabled = true;
+        try {
+            const d = await api(`/api/deals/${id}/action`, { method: 'POST', body: JSON.stringify({ action, ...extra }) });
+            if (typeof d.balance === 'number') { currentUser.balance = d.balance; updateBalance(d.balance); }
+            tg?.HapticFeedback?.notificationOccurred('success');
+            showToast('✅ ' + d.status_label, 'success');
+            await loadDeals();
+            openDeal(id);
+        } catch (e) {
+            showToast(e.error || 'Erreur', 'error');
+            if (btn) btn.disabled = false;
+        }
+    }
+
+    // ─── Retraits ───
+    async function loadWithdrawals() {
+        try {
+            const r = await api('/api/withdrawals');
+            document.getElementById('wd-min').textContent = `Retrait minimum : ${money(r.min)}. L'admin envoie le paiement manuellement.`;
+            const L = { en_attente: ['b-wait', 'En attente'], paye: ['b-done', 'Envoyé'], refuse: ['b-off', 'Refusé'] };
+            document.getElementById('wd-list').innerHTML = r.items.map(w => `
+                <div class="deal-card" style="cursor:default">
+                    <div class="deal-top"><div class="deal-title">Retrait #${w.id} · ${esc(w.method)}</div><div class="deal-amount">${money(w.amount)}</div></div>
+                    <div class="deal-meta">${esc(w.address)} · ${formatDate(w.created_at)}</div>
+                    <span class="badge ${L[w.status][0]}">${L[w.status][1]}</span>
+                </div>`).join('');
+        } catch (e) {}
+    }
+
+    async function requestWithdraw() {
+        const amount = document.getElementById('wd-amount').value;
+        const method = document.getElementById('wd-method').value;
+        const address = document.getElementById('wd-address').value;
+        if (!(await askConfirm(`Retirer ${money(amount || 0)} vers ${method} ?`))) return;
+        try {
+            const r = await api('/api/withdrawals', { method: 'POST', body: JSON.stringify({ amount, method, address }) });
+            currentUser.balance = r.balance; updateBalance(r.balance);
+            document.getElementById('wd-amount').value = '';
+            showToast('✅ Demande envoyée à l\'admin', 'success');
+            loadWithdrawals();
+        } catch (e) { showToast(e.error || 'Erreur', 'error'); }
+    }
+
+    // ─── Admin escrow ───
+    async function loadAdminEscrow() {
+        try {
+            const [disputes, wds, all] = await Promise.all([
+                api('/api/admin/deals?status=litige'), api('/api/admin/withdrawals'), api('/api/admin/deals')]);
+            document.getElementById('disp-count').textContent = disputes.length ? `(${disputes.length})` : '';
+            document.getElementById('admin-disputes').innerHTML = disputes.length ? disputes.map(d => `
+                <div class="deal-card" style="cursor:default">
+                    <div class="deal-top"><div class="deal-title">#${d.id} · ${esc(d.title)}</div><div class="deal-amount">${money(d.amount)}</div></div>
+                    <div class="deal-meta">Acheteur ${esc(d.buyer)} · Vendeur ${esc(d.seller)}</div>
+                    <div class="deal-meta">📝 ${esc(d.description || '—')}</div>
+                    <div class="action-hint">Motif : ${esc(d.dispute_reason || '')}</div>
+                    <div class="btn-row">
+                        <button class="btn-buy" onclick="resolveDeal(${d.id}, 'vendeur', this)">Payer le vendeur</button>
+                        <button class="btn-buy btn-secondary" onclick="resolveDeal(${d.id}, 'acheteur', this)">Rembourser l'acheteur</button>
+                    </div>
+                </div>`).join('') : '<div class="empty-state">Aucun litige 👍</div>';
+            document.getElementById('wd-count').textContent = wds.length ? `(${wds.length})` : '';
+            document.getElementById('admin-withdrawals').innerHTML = wds.length ? wds.map(w => `
+                <div class="deal-card" style="cursor:default">
+                    <div class="deal-top"><div class="deal-title">#${w.id} · ${esc(w.user)}</div><div class="deal-amount">${money(w.amount)}</div></div>
+                    <div class="deal-meta">${esc(w.method)}</div>
+                    <div class="deal-meta" style="word-break:break-all;user-select:all;color:var(--text)">${esc(w.address)}</div>
+                    <div class="btn-row">
+                        <button class="btn-buy" onclick="processWd(${w.id}, 'paye', this)">✅ Payé</button>
+                        <button class="btn-buy btn-secondary" onclick="processWd(${w.id}, 'refuse', this)">❌ Refuser</button>
+                    </div>
+                </div>`).join('') : '<div class="empty-state">Aucun retrait en attente</div>';
+            const active = all.filter(d => ['attente_acceptation', 'attente_paiement', 'paye', 'livre'].includes(d.status));
+            document.getElementById('admin-active').innerHTML = active.length ? active.map(d => `
+                <div class="client-row"><div class="client-info">
+                    <div class="client-name">#${d.id} · ${esc(d.title)}</div>
+                    <div class="client-id">${esc(d.buyer)} → ${esc(d.seller)} · ${esc(d.status_label)}</div>
+                </div><div class="client-balance">${money(d.amount)}</div></div>`).join('') : '<div class="empty-state">Aucune transaction en cours</div>';
+        } catch (e) { console.error(e); }
+    }
+
+    async function resolveDeal(id, to, btn) {
+        const msg = to === 'vendeur' ? 'Verser l\'argent bloqué au vendeur ?' : 'Rembourser l\'acheteur ?';
+        if (!(await askConfirm(msg))) return;
+        btn.disabled = true;
+        try {
+            await api(`/api/admin/deals/${id}/resolve`, { method: 'POST', body: JSON.stringify({ to }) });
+            showToast('✅ Litige tranché', 'success');
+            loadAdminData();
+        } catch (e) { showToast(e.error || 'Erreur', 'error'); btn.disabled = false; }
+    }
+
+    async function processWd(id, action, btn) {
+        const msg = action === 'paye' ? 'Confirmer que tu as envoyé ce paiement ?' : 'Refuser et recréditer le client ?';
+        if (!(await askConfirm(msg))) return;
+        btn.disabled = true;
+        try {
+            await api(`/api/admin/withdrawals/${id}`, { method: 'POST', body: JSON.stringify({ action }) });
+            showToast('✅ Retrait traité', 'success');
+            loadAdminData();
+        } catch (e) { showToast(e.error || 'Erreur', 'error'); btn.disabled = false; }
     }
 
     // ─── Start ───
