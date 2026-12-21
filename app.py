@@ -18,7 +18,7 @@ from functools import wraps
 
 from flask import Flask, request, jsonify, render_template, send_from_directory
 from telegram import Bot, Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 import threading
 
 # ─── Configuration ───────────────────────────────────────────────
@@ -27,7 +27,14 @@ ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 DB_PATH = os.getenv("DB_PATH", "boutique.db")
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://ton-domaine.com")  # URL publique du Mini App
 SECRET_KEY = os.getenv("SECRET_KEY", "change-moi-en-prod")
-CURRENCY = "€"
+CURRENCY = os.getenv("CURRENCY", "$")
+SHOP_NAME = os.getenv("SHOP_NAME", "Escrow Boutique")
+REG_BONUS = float(os.getenv("REG_BONUS", "0"))          # bonus offert après vérification
+CHAT_URL = os.getenv("CHAT_URL", "")                     # ex : https://t.me/mon_groupe
+NEWS_URL = os.getenv("NEWS_URL", "")                     # ex : https://t.me/ma_chaine
+SUPPORT_URL = os.getenv("SUPPORT_URL", "")               # ex : https://t.me/mon_pseudo
+ESCROW_FEE = float(os.getenv("ESCROW_FEE", "0"))         # commission escrow en %, payée par le vendeur
+MIN_WITHDRAW = float(os.getenv("MIN_WITHDRAW", "1"))     # retrait minimum
 PORT = int(os.getenv("PORT", "5000"))
 
 app = Flask(__name__, static_folder="static", template_folder="templates")
@@ -101,8 +108,76 @@ def init_db():
             FOREIGN KEY (user_id) REFERENCES users(user_id)
         );
     """)
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS deals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            buyer_id INTEGER NOT NULL,
+            seller_id INTEGER NOT NULL,
+            creator_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT,
+            amount REAL NOT NULL,
+            fee_percent REAL NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'attente_acceptation',
+            dispute_reason TEXT,
+            dispute_by INTEGER,
+            created_at TEXT DEFAULT (datetime('now')),
+            updated_at TEXT DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS withdrawals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            amount REAL NOT NULL,
+            method TEXT NOT NULL,
+            address TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'en_attente',
+            created_at TEXT DEFAULT (datetime('now')),
+            processed_at TEXT
+        );
+    """)
+    # Migrations (colonnes ajoutées après la 1re version)
+    for col in ("verified INTEGER DEFAULT 0", "discount REAL DEFAULT 0"):
+        try:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {col}")
+        except sqlite3.OperationalError:
+            pass
     conn.commit()
     conn.close()
+
+def upsert_user(u: dict):
+    """Crée l'utilisateur s'il n'existe pas, sinon met à jour son @ et son nom."""
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO users (user_id, username, first_name, last_name) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, "
+        "first_name=excluded.first_name, last_name=excluded.last_name",
+        (u["id"], u.get("username") or "", u.get("first_name") or "", u.get("last_name") or ""),
+    )
+    conn.commit()
+    conn.close()
+
+def user_profile(user_id: int) -> dict | None:
+    conn = get_db()
+    u = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+    if not u:
+        conn.close()
+        return None
+    n = conn.execute(
+        "SELECT COUNT(*) FROM transactions WHERE user_id = ? AND type = 'achat'", (user_id,)
+    ).fetchone()[0]
+    deals = conn.execute(
+        "SELECT COUNT(*) FROM deals WHERE (buyer_id = ? OR seller_id = ?) AND status = 'termine'",
+        (user_id, user_id)).fetchone()[0]
+    conn.close()
+    return {
+        "user_id": u["user_id"], "username": u["username"], "first_name": u["first_name"],
+        "balance": u["balance"], "discount": u["discount"] or 0, "purchases": n, "deals": deals,
+        "verified": bool(u["verified"]) or u["user_id"] in ADMIN_IDS,
+        "is_admin": u["user_id"] in ADMIN_IDS,
+    }
+
+def final_price(price: float, discount: float) -> float:
+    return round(price * (1 - max(0.0, min(discount or 0, 100)) / 100), 2)
 
 # ─── Validation Telegram ─────────────────────────────────────────
 
@@ -150,21 +225,12 @@ def require_auth(f):
         if not user_data:
             return jsonify({"error": "Non autorisé"}), 401
 
-        # Créer ou mettre à jour l'utilisateur
-        conn = get_db()
-        existing = conn.execute(
-            "SELECT * FROM users WHERE user_id = ?", (user_data["id"],)
-        ).fetchone()
-
-        if not existing:
-            conn.execute(
-                "INSERT INTO users (user_id, username, first_name, last_name) VALUES (?, ?, ?, ?)",
-                (user_data["id"], user_data.get("username", ""),
-                 user_data.get("first_name", ""), user_data.get("last_name", ""))
-            )
-            conn.commit()
-
-        conn.close()
+        # Créer ou mettre à jour l'utilisateur (@ à jour pour /credit)
+        upsert_user(user_data)
+        prof = user_profile(user_data["id"])
+        if not prof["verified"]:
+            return jsonify({"error": "verify",
+                            "message": "Ouvre le bot et tape /start pour vérifier ton compte."}), 403
         request.tg_user = user_data
         return f(*args, **kwargs)
     return decorated
@@ -194,19 +260,10 @@ def serve_static(filename):
 @app.route("/api/me")
 @require_auth
 def api_me():
-    conn = get_db()
-    user = conn.execute(
-        "SELECT * FROM users WHERE user_id = ?",
-        (request.tg_user["id"],)
-    ).fetchone()
-    conn.close()
-    return jsonify({
-        "user_id": user["user_id"],
-        "username": user["username"],
-        "first_name": user["first_name"],
-        "balance": user["balance"],
-        "is_admin": user["user_id"] in ADMIN_IDS
-    })
+    prof = user_profile(request.tg_user["id"])
+    prof.update({"currency": CURRENCY, "shop_name": SHOP_NAME,
+                 "links": {"chat": CHAT_URL, "news": NEWS_URL, "support": SUPPORT_URL}})
+    return jsonify(prof)
 
 @app.route("/api/products")
 @require_auth
@@ -218,11 +275,13 @@ def api_products():
         "WHERE p.active = 1 GROUP BY p.id ORDER BY p.category, p.name"
     ).fetchall()
     conn.close()
+    disc = user_profile(request.tg_user["id"])["discount"]
     return jsonify([{
         "id": p["id"],
         "name": p["name"],
         "description": p["description"],
         "price": p["price"],
+        "final_price": final_price(p["price"], disc),
         "category": p["category"],
         "emoji": p["emoji"],
         "stock": p["stock"]
@@ -235,20 +294,24 @@ def api_buy(product_id):
     conn = get_db()
 
     try:
+        conn.execute("BEGIN IMMEDIATE")  # verrou : pas de double vente du même code
         user = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
         product = conn.execute(
             "SELECT * FROM products WHERE id = ? AND active = 1", (product_id,)
         ).fetchone()
 
         if not product:
+            conn.rollback()
             return jsonify({"error": "Produit introuvable"}), 404
 
-        if user["balance"] < product["price"]:
+        price = final_price(product["price"], user["discount"])
+        if user["balance"] < price:
+            conn.rollback()
             return jsonify({
                 "error": "Solde insuffisant",
                 "balance": user["balance"],
-                "price": product["price"],
-                "deficit": product["price"] - user["balance"]
+                "price": price,
+                "deficit": round(price - user["balance"], 2)
             }), 400
 
         stock_item = conn.execute(
@@ -257,12 +320,13 @@ def api_buy(product_id):
         ).fetchone()
 
         if not stock_item:
+            conn.rollback()
             return jsonify({"error": "Rupture de stock"}), 400
 
         # Débiter
         conn.execute(
             "UPDATE users SET balance = balance - ? WHERE user_id = ?",
-            (product["price"], user_id)
+            (price, user_id)
         )
         # Marquer vendu
         conn.execute(
@@ -273,20 +337,21 @@ def api_buy(product_id):
         conn.execute(
             "INSERT INTO transactions (user_id, type, amount, description, product_name) "
             "VALUES (?, 'achat', ?, ?, ?)",
-            (user_id, -product["price"], f"Achat : {product['name']}", product["name"])
+            (user_id, -price, f"Achat : {product['name']}", product["name"])
         )
         conn.commit()
 
-        new_balance = user["balance"] - product["price"]
+        new_balance = round(user["balance"] - price, 2)
 
-        # Notification admin via Telegram
-        notify_admin_sale(user, product, new_balance)
+        # Notification admin via Telegram (en arrière-plan pour ne pas ralentir l'achat)
+        threading.Thread(target=notify_admin_sale, args=(dict(user), dict(product), new_balance, price),
+                         daemon=True).start()
 
         return jsonify({
             "success": True,
             "content": stock_item["content"],
             "product": product["name"],
-            "paid": product["price"],
+            "paid": price,
             "new_balance": new_balance
         })
 
@@ -323,8 +388,30 @@ def api_admin_clients():
         "username": u["username"],
         "first_name": u["first_name"],
         "balance": u["balance"],
+        "discount": u["discount"] or 0,
+        "verified": bool(u["verified"]),
         "created_at": u["created_at"]
     } for u in users])
+
+@app.route("/api/admin/discount", methods=["POST"])
+@require_auth
+@require_admin
+def api_admin_discount():
+    data = request.get_json() or {}
+    try:
+        user_id = int(data.get("user_id"))
+        discount = float(data.get("discount", 0))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Données invalides"}), 400
+    if not 0 <= discount <= 100:
+        return jsonify({"error": "La remise doit être entre 0 et 100 %"}), 400
+    conn = get_db()
+    cur = conn.execute("UPDATE users SET discount = ? WHERE user_id = ?", (discount, user_id))
+    conn.commit()
+    conn.close()
+    if not cur.rowcount:
+        return jsonify({"error": "Client introuvable"}), 404
+    return jsonify({"success": True, "discount": discount})
 
 @app.route("/api/admin/credit", methods=["POST"])
 @require_auth
@@ -471,9 +558,20 @@ def api_admin_stats():
         "JOIN users u ON u.user_id = t.user_id "
         "WHERE t.type = 'achat' ORDER BY t.created_at DESC LIMIT 10"
     ).fetchall()
+    esc_held = conn.execute("SELECT COUNT(*) c, COALESCE(SUM(amount),0) s FROM deals "
+                            "WHERE status IN ('paye','livre','litige')").fetchone()
+    esc_done = conn.execute("SELECT COUNT(*) c, COALESCE(SUM(amount),0) s, "
+                            "COALESCE(SUM(ROUND(amount*fee_percent/100,2)),0) f FROM deals WHERE status='termine'").fetchone()
+    disputes = conn.execute("SELECT COUNT(*) FROM deals WHERE status='litige'").fetchone()[0]
+    pending_w = conn.execute("SELECT COUNT(*) c, COALESCE(SUM(amount),0) s FROM withdrawals "
+                             "WHERE status='en_attente'").fetchone()
     conn.close()
 
     return jsonify({
+        "escrow_held_count": esc_held["c"], "escrow_held_amount": esc_held["s"],
+        "escrow_done_count": esc_done["c"], "escrow_done_amount": esc_done["s"],
+        "escrow_fees": esc_done["f"], "disputes": disputes,
+        "withdrawals_pending": pending_w["c"], "withdrawals_pending_amount": pending_w["s"],
         "total_users": total_users,
         "total_balance": total_balance,
         "total_sales_count": sales["cnt"],
@@ -488,16 +586,348 @@ def api_admin_stats():
         } for s in recent_sales]
     })
 
+# ─── Escrow acheteur ↔ vendeur ───────────────────────────────────
+#
+# attente_acceptation → (l'autre partie accepte) → attente_paiement
+# attente_paiement    → (l'acheteur paie, argent bloqué) → paye
+# paye                → (le vendeur marque livré) → livre
+# paye / livre        → (l'acheteur confirme) → termine : vendeur crédité (montant - commission)
+# paye / livre        → (le vendeur annule) → rembourse : acheteur recrédité
+# paye / livre        → (une partie ouvre un litige) → litige → l'admin tranche
+# attente_*           → (une partie annule) → annule
+
+STATUS_LABELS = {
+    "attente_acceptation": "En attente d'acceptation",
+    "attente_paiement": "En attente du paiement",
+    "paye": "Payé — argent bloqué",
+    "livre": "Livré — en attente de confirmation",
+    "litige": "Litige en cours",
+    "termine": "Terminé",
+    "rembourse": "Remboursé",
+    "annule": "Annulé",
+}
+
+def _uname(conn, uid):
+    r = conn.execute("SELECT username, first_name FROM users WHERE user_id = ?", (uid,)).fetchone()
+    if not r:
+        return str(uid)
+    return "@" + r["username"] if r["username"] else (r["first_name"] or str(uid))
+
+def deal_json(conn, d, me):
+    fee = round(d["amount"] * d["fee_percent"] / 100, 2)
+    return {
+        "id": d["id"], "title": d["title"], "description": d["description"],
+        "amount": d["amount"], "fee_percent": d["fee_percent"], "fee": fee,
+        "seller_gets": round(d["amount"] - fee, 2),
+        "status": d["status"], "status_label": STATUS_LABELS.get(d["status"], d["status"]),
+        "role": "acheteur" if me == d["buyer_id"] else "vendeur" if me == d["seller_id"] else "admin",
+        "buyer": _uname(conn, d["buyer_id"]), "seller": _uname(conn, d["seller_id"]),
+        "buyer_id": d["buyer_id"], "seller_id": d["seller_id"],
+        "creator_is_me": d["creator_id"] == me,
+        "dispute_reason": d["dispute_reason"],
+        "created_at": d["created_at"], "updated_at": d["updated_at"],
+    }
+
+def _log(conn, uid, typ, amount, desc):
+    conn.execute("INSERT INTO transactions (user_id, type, amount, description) VALUES (?, ?, ?, ?)",
+                 (uid, typ, amount, desc))
+
+def _notify_later(msgs):
+    """msgs : liste de (chat_id, texte) envoyés en arrière-plan."""
+    def run():
+        for cid, txt in msgs:
+            tg_send(cid, txt)
+    if msgs:
+        threading.Thread(target=run, daemon=True).start()
+
+def _release_to_seller(conn, d, reason):
+    fee = round(d["amount"] * d["fee_percent"] / 100, 2)
+    net = round(d["amount"] - fee, 2)
+    conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (net, d["seller_id"]))
+    _log(conn, d["seller_id"], "escrow_recu", net, f"Escrow #{d['id']} : {d['title']}" + (f" (commission {fee:.2f})" if fee else ""))
+    conn.execute("UPDATE deals SET status = 'termine', updated_at = datetime('now') WHERE id = ?", (d["id"],))
+    return net
+
+def _refund_buyer(conn, d):
+    conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (d["amount"], d["buyer_id"]))
+    _log(conn, d["buyer_id"], "escrow_rembourse", d["amount"], f"Remboursement escrow #{d['id']} : {d['title']}")
+    conn.execute("UPDATE deals SET status = 'rembourse', updated_at = datetime('now') WHERE id = ?", (d["id"],))
+
+@app.route("/api/deals")
+@require_auth
+def api_deals():
+    me = request.tg_user["id"]
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT * FROM deals WHERE buyer_id = ? OR seller_id = ? ORDER BY updated_at DESC LIMIT 100",
+        (me, me)).fetchall()
+    out = [deal_json(conn, d, me) for d in rows]
+    conn.close()
+    return jsonify({"deals": out, "fee_percent": ESCROW_FEE})
+
+@app.route("/api/deals", methods=["POST"])
+@require_auth
+def api_deal_create():
+    me = request.tg_user["id"]
+    data = request.get_json() or {}
+    role = data.get("role")
+    other = (data.get("counterparty") or "").strip().lstrip("@").lower()
+    title = (data.get("title") or "").strip()[:120]
+    desc = (data.get("description") or "").strip()[:1000]
+    try:
+        amount = round(float(data.get("amount")), 2)
+    except (TypeError, ValueError):
+        return jsonify({"error": "Montant invalide"}), 400
+    if role not in ("acheteur", "vendeur"):
+        return jsonify({"error": "Choisis si tu es l'acheteur ou le vendeur"}), 400
+    if not other or not title:
+        return jsonify({"error": "Indique le @ de l'autre personne et l'objet de la transaction"}), 400
+    if amount <= 0:
+        return jsonify({"error": "Le montant doit être supérieur à 0"}), 400
+    conn = get_db()
+    o = conn.execute("SELECT user_id FROM users WHERE LOWER(username) = ? AND verified = 1", (other,)).fetchone()
+    if not o:
+        conn.close()
+        return jsonify({"error": f"@{other} n'a pas encore démarré le bot. Demande-lui d'ouvrir le bot et de taper /start."}), 404
+    if o["user_id"] == me:
+        conn.close()
+        return jsonify({"error": "Tu ne peux pas faire une transaction avec toi-même"}), 400
+    buyer, seller = (me, o["user_id"]) if role == "acheteur" else (o["user_id"], me)
+    cur = conn.execute(
+        "INSERT INTO deals (buyer_id, seller_id, creator_id, title, description, amount, fee_percent) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)", (buyer, seller, me, title, desc, amount, ESCROW_FEE))
+    conn.commit()
+    d = conn.execute("SELECT * FROM deals WHERE id = ?", (cur.lastrowid,)).fetchone()
+    res = deal_json(conn, d, me)
+    who = _uname(conn, me)
+    conn.close()
+    _notify_later([(o["user_id"],
+        f"🤝 Nouvelle transaction escrow #{d['id']}\n\n{who} te propose : {title}\n"
+        f"💰 Montant : {amount:.2f} {CURRENCY}\nTu es le {'vendeur' if role == 'acheteur' else 'acheteur'}.\n\n"
+        f"Ouvre l'application pour accepter ou refuser.")])
+    return jsonify(res)
+
+@app.route("/api/deals/<int:deal_id>/action", methods=["POST"])
+@require_auth
+def api_deal_action(deal_id):
+    me = request.tg_user["id"]
+    data = request.get_json() or {}
+    action = data.get("action")
+    conn = get_db()
+    msgs = []
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        d = conn.execute("SELECT * FROM deals WHERE id = ?", (deal_id,)).fetchone()
+        if not d or me not in (d["buyer_id"], d["seller_id"]):
+            conn.rollback()
+            return jsonify({"error": "Transaction introuvable"}), 404
+        is_buyer, st = me == d["buyer_id"], d["status"]
+        other = d["seller_id"] if is_buyer else d["buyer_id"]
+        who, tag = _uname(conn, me), f"#{d['id']} « {d['title']} »"
+
+        def bad(msg="Action impossible à ce stade"):
+            conn.rollback()
+            return jsonify({"error": msg}), 400
+
+        if action == "accept":
+            if st != "attente_acceptation" or d["creator_id"] == me:
+                return bad()
+            conn.execute("UPDATE deals SET status='attente_paiement', updated_at=datetime('now') WHERE id=?", (deal_id,))
+            msgs.append((other, f"✅ {who} a accepté la transaction {tag}." +
+                         ("" if is_buyer else "\n💳 Tu peux maintenant payer dans l'application.")))
+            if is_buyer:
+                msgs.append((me, f"💳 Transaction {tag} acceptée : paie {d['amount']:.2f} {CURRENCY} dans l'application pour bloquer l'argent."))
+        elif action == "cancel":
+            if st not in ("attente_acceptation", "attente_paiement"):
+                return bad("Le paiement est déjà fait : utilise « Rembourser » (vendeur) ou « Ouvrir un litige ».")
+            conn.execute("UPDATE deals SET status='annule', updated_at=datetime('now') WHERE id=?", (deal_id,))
+            msgs.append((other, f"❌ {who} a annulé la transaction {tag}."))
+        elif action == "pay":
+            if st != "attente_paiement" or not is_buyer:
+                return bad()
+            bal = conn.execute("SELECT balance FROM users WHERE user_id=?", (me,)).fetchone()["balance"]
+            if bal < d["amount"]:
+                return bad(f"Solde insuffisant : il manque {d['amount'] - bal:.2f} {CURRENCY}. Recharge ton compte d'abord.")
+            conn.execute("UPDATE users SET balance = balance - ? WHERE user_id = ?", (d["amount"], me))
+            _log(conn, me, "escrow_bloque", -d["amount"], f"Paiement escrow #{d['id']} : {d['title']}")
+            conn.execute("UPDATE deals SET status='paye', updated_at=datetime('now') WHERE id=?", (deal_id,))
+            msgs.append((other, f"🔒 {who} a payé {d['amount']:.2f} {CURRENCY} pour {tag}.\n"
+                                f"L'argent est bloqué en escrow. Livre maintenant, puis marque « Livré » dans l'application."))
+        elif action == "delivered":
+            if st != "paye" or is_buyer:
+                return bad()
+            conn.execute("UPDATE deals SET status='livre', updated_at=datetime('now') WHERE id=?", (deal_id,))
+            msgs.append((other, f"📦 {who} indique avoir livré {tag}.\nVérifie puis confirme la réception dans l'application "
+                                f"(ou ouvre un litige en cas de problème)."))
+        elif action == "confirm":
+            if st not in ("paye", "livre") or not is_buyer:
+                return bad()
+            net = _release_to_seller(conn, d, "confirmation")
+            msgs.append((other, f"💰 {who} a confirmé la réception de {tag}.\n+{net:.2f} {CURRENCY} ajoutés à ton solde."))
+        elif action == "refund":
+            if st not in ("paye", "livre") or is_buyer:
+                return bad()
+            _refund_buyer(conn, d)
+            msgs.append((other, f"↩️ {who} a annulé {tag} : {d['amount']:.2f} {CURRENCY} remboursés sur ton solde."))
+        elif action == "dispute":
+            if st not in ("paye", "livre"):
+                return bad()
+            reason = (data.get("reason") or "").strip()[:500] or "Non précisé"
+            conn.execute("UPDATE deals SET status='litige', dispute_reason=?, dispute_by=?, updated_at=datetime('now') "
+                         "WHERE id=?", (reason, me, deal_id))
+            msgs.append((other, f"⚖️ {who} a ouvert un litige sur {tag}.\nMotif : {reason}\nL'administrateur va trancher."))
+            for a in ADMIN_IDS:
+                msgs.append((a, f"⚖️ LITIGE escrow {tag}\nOuvert par {who}\n"
+                                f"Acheteur : {_uname(conn, d['buyer_id'])} · Vendeur : {_uname(conn, d['seller_id'])}\n"
+                                f"Montant bloqué : {d['amount']:.2f} {CURRENCY}\nMotif : {reason}\n\n"
+                                f"Tranche dans l'application → Admin → Litiges."))
+        else:
+            return bad("Action inconnue")
+        conn.commit()
+        d = conn.execute("SELECT * FROM deals WHERE id = ?", (deal_id,)).fetchone()
+        res = deal_json(conn, d, me)
+        res["balance"] = conn.execute("SELECT balance FROM users WHERE user_id=?", (me,)).fetchone()["balance"]
+    finally:
+        conn.close()
+    _notify_later(msgs)
+    return jsonify(res)
+
+@app.route("/api/admin/deals")
+@require_auth
+@require_admin
+def api_admin_deals():
+    status = request.args.get("status")
+    conn = get_db()
+    q = "SELECT * FROM deals" + (" WHERE status = ?" if status else "") + " ORDER BY updated_at DESC LIMIT 100"
+    rows = conn.execute(q, (status,) if status else ()).fetchall()
+    out = [deal_json(conn, d, request.tg_user["id"]) for d in rows]
+    conn.close()
+    return jsonify(out)
+
+@app.route("/api/admin/deals/<int:deal_id>/resolve", methods=["POST"])
+@require_auth
+@require_admin
+def api_admin_resolve(deal_id):
+    to = (request.get_json() or {}).get("to")
+    if to not in ("vendeur", "acheteur"):
+        return jsonify({"error": "Choisis vendeur ou acheteur"}), 400
+    conn = get_db()
+    msgs = []
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        d = conn.execute("SELECT * FROM deals WHERE id = ?", (deal_id,)).fetchone()
+        if not d or d["status"] not in ("paye", "livre", "litige"):
+            conn.rollback()
+            return jsonify({"error": "Cette transaction n'a pas d'argent bloqué"}), 400
+        tag = f"#{d['id']} « {d['title']} »"
+        if to == "vendeur":
+            net = _release_to_seller(conn, d, "admin")
+            msgs += [(d["seller_id"], f"⚖️ Décision admin sur {tag} : en ta faveur. +{net:.2f} {CURRENCY} sur ton solde."),
+                     (d["buyer_id"], f"⚖️ Décision admin sur {tag} : l'argent a été versé au vendeur.")]
+        else:
+            _refund_buyer(conn, d)
+            msgs += [(d["buyer_id"], f"⚖️ Décision admin sur {tag} : en ta faveur. {d['amount']:.2f} {CURRENCY} remboursés."),
+                     (d["seller_id"], f"⚖️ Décision admin sur {tag} : l'acheteur a été remboursé.")]
+        conn.commit()
+    finally:
+        conn.close()
+    _notify_later(msgs)
+    return jsonify({"success": True})
+
+# ─── Retraits ────────────────────────────────────────────────────
+
+@app.route("/api/withdrawals")
+@require_auth
+def api_withdrawals():
+    conn = get_db()
+    rows = conn.execute("SELECT * FROM withdrawals WHERE user_id = ? ORDER BY id DESC LIMIT 20",
+                        (request.tg_user["id"],)).fetchall()
+    conn.close()
+    return jsonify({"min": MIN_WITHDRAW, "items": [dict(r) for r in rows]})
+
+@app.route("/api/withdrawals", methods=["POST"])
+@require_auth
+def api_withdraw_request():
+    me = request.tg_user["id"]
+    data = request.get_json() or {}
+    method = (data.get("method") or "").strip()[:40]
+    address = (data.get("address") or "").strip()[:200]
+    try:
+        amount = round(float(data.get("amount")), 2)
+    except (TypeError, ValueError):
+        return jsonify({"error": "Montant invalide"}), 400
+    if amount < MIN_WITHDRAW:
+        return jsonify({"error": f"Retrait minimum : {MIN_WITHDRAW:.2f} {CURRENCY}"}), 400
+    if not method or not address:
+        return jsonify({"error": "Indique la méthode et l'adresse de réception"}), 400
+    conn = get_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        bal = conn.execute("SELECT balance FROM users WHERE user_id=?", (me,)).fetchone()["balance"]
+        if bal < amount:
+            conn.rollback()
+            return jsonify({"error": "Solde insuffisant"}), 400
+        conn.execute("UPDATE users SET balance = balance - ? WHERE user_id = ?", (amount, me))
+        cur = conn.execute("INSERT INTO withdrawals (user_id, amount, method, address) VALUES (?, ?, ?, ?)",
+                           (me, amount, method, address))
+        _log(conn, me, "retrait", -amount, f"Demande de retrait #{cur.lastrowid} ({method})")
+        conn.commit()
+        who = _uname(conn, me)
+        new_bal = bal - amount
+    finally:
+        conn.close()
+    _notify_later([(a, f"💸 Demande de retrait #{cur.lastrowid}\n{who} : {amount:.2f} {CURRENCY}\n"
+                       f"Méthode : {method}\nAdresse : {address}\n\nÀ traiter dans l'application → Admin → Retraits.")
+                   for a in ADMIN_IDS])
+    return jsonify({"success": True, "balance": new_bal})
+
+@app.route("/api/admin/withdrawals")
+@require_auth
+@require_admin
+def api_admin_withdrawals():
+    conn = get_db()
+    rows = conn.execute("SELECT * FROM withdrawals WHERE status = 'en_attente' ORDER BY id").fetchall()
+    out = [dict(r, user=_uname(conn, r["user_id"])) for r in rows]
+    conn.close()
+    return jsonify(out)
+
+@app.route("/api/admin/withdrawals/<int:wid>", methods=["POST"])
+@require_auth
+@require_admin
+def api_admin_withdrawal_process(wid):
+    action = (request.get_json() or {}).get("action")
+    if action not in ("paye", "refuse"):
+        return jsonify({"error": "Action invalide"}), 400
+    conn = get_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        w = conn.execute("SELECT * FROM withdrawals WHERE id = ? AND status = 'en_attente'", (wid,)).fetchone()
+        if not w:
+            conn.rollback()
+            return jsonify({"error": "Retrait déjà traité ou introuvable"}), 400
+        conn.execute("UPDATE withdrawals SET status = ?, processed_at = datetime('now') WHERE id = ?", (action, wid))
+        if action == "refuse":
+            conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (w["amount"], w["user_id"]))
+            _log(conn, w["user_id"], "credit", w["amount"], f"Retrait #{wid} refusé : montant recrédité")
+        conn.commit()
+    finally:
+        conn.close()
+    _notify_later([(w["user_id"],
+        f"✅ Ton retrait #{wid} de {w['amount']:.2f} {CURRENCY} a été envoyé ({w['method']})." if action == "paye"
+        else f"❌ Ton retrait #{wid} a été refusé. {w['amount']:.2f} {CURRENCY} recrédités sur ton solde.")])
+    return jsonify({"success": True})
+
 # ─── Notifications Telegram ──────────────────────────────────────
 
-def notify_admin_sale(user, product, new_balance):
+def notify_admin_sale(user, product, new_balance, price=None):
     """Notifie l'admin d'une vente."""
     username = user["username"] or user["first_name"]
+    price = product["price"] if price is None else price
     text = (
         f"🔔 Vente !\n\n"
         f"👤 @{username} (ID: {user['user_id']})\n"
         f"📦 {product['name']}\n"
-        f"💰 {product['price']:.2f}{CURRENCY}\n"
+        f"💰 {price:.2f}{CURRENCY}\n"
         f"💳 Solde client : {new_balance:.2f}{CURRENCY}"
     )
     for admin_id in ADMIN_IDS:
@@ -515,15 +945,123 @@ def notify_user_credit(user_id, amount, new_balance):
 
 # ─── Bot Telegram (commandes admin rapides) ──────────────────────
 
+import random
+from io import BytesIO
+
+_captchas: dict[int, str] = {}  # user_id -> code attendu
+
+def make_captcha_image(code: str) -> BytesIO:
+    """Image avec le code en chiffres colorés et décalés + bruit."""
+    from PIL import Image, ImageDraw, ImageFont
+    img = Image.new("RGB", (360, 140), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    try:
+        font = ImageFont.load_default(size=44)
+    except TypeError:
+        font = ImageFont.load_default()
+    for _ in range(6):
+        d.line([(random.randint(0, 360), random.randint(0, 140)),
+                (random.randint(0, 360), random.randint(0, 140))],
+               fill=tuple(random.randint(150, 230) for _ in range(3)), width=2)
+    x = 70
+    for ch in code:
+        color = tuple(random.randint(0, 140) for _ in range(3))
+        d.text((x, 45 + random.randint(-18, 18)), ch, fill=color, font=font)
+        x += 55 + random.randint(-6, 8)
+    buf = BytesIO()
+    img.save(buf, "PNG")
+    buf.seek(0)
+    return buf
+
+async def send_captcha(chat, user_id: int):
+    code = f"{random.randint(1000, 9999)}"
+    _captchas[user_id] = code
+    options = {code}
+    while len(options) < 8:
+        options.add(f"{random.randint(1000, 9999)}")
+    options = list(options)
+    random.shuffle(options)
+    kb = [[InlineKeyboardButton(o, callback_data=f"cap:{o}") for o in options[i:i + 4]]
+          for i in (0, 4)]
+    await chat.send_photo(photo=make_captcha_image(code),
+                          caption="🤖 Vérification : choisis le nombre affiché sur l'image",
+                          reply_markup=InlineKeyboardMarkup(kb))
+
+def profile_text(p: dict) -> str:
+    return (f"🏪 {SHOP_NAME}\n\n"
+            f"🆔 ID : {p['user_id']}\n"
+            f"💰 Solde : {p['balance']:.2f} {CURRENCY}\n"
+            f"🤝 Transactions escrow terminées : {p['deals']}\n\n"
+            f"🔒 Paiement sécurisé : l'argent reste bloqué jusqu'à ce que l'acheteur confirme la réception.")
+
+def main_keyboard() -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton("🔒 Ouvrir l'escrow", web_app=WebAppInfo(url=WEBAPP_URL))]]
+    links = [("💬 Chat", CHAT_URL), ("📰 Actualités", NEWS_URL)]
+    row = [InlineKeyboardButton(t, url=u) for t, u in links if u]
+    if row:
+        rows.append(row)
+    if SUPPORT_URL:
+        rows.append([InlineKeyboardButton("🆘 Support", url=SUPPORT_URL)])
+    return InlineKeyboardMarkup(rows)
+
 async def bot_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = [[InlineKeyboardButton(
-        "🏪 Ouvrir la Boutique",
-        web_app=WebAppInfo(url=WEBAPP_URL)
-    )]]
+    u = update.effective_user
+    upsert_user({"id": u.id, "username": u.username, "first_name": u.first_name,
+                 "last_name": u.last_name})
+    prof = user_profile(u.id)
+    if not prof["verified"]:
+        await send_captcha(update.effective_chat, u.id)
+        return
+    await update.effective_chat.send_message(profile_text(prof), reply_markup=main_keyboard())
+
+async def bot_captcha_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    answer = q.data.split(":", 1)[1]
+    expected = _captchas.get(uid)
+    if expected is None:
+        await q.answer("Tape /start pour recommencer")
+        return
+    if answer != expected:
+        await q.answer("❌ Mauvais nombre, réessaie", show_alert=True)
+        await q.message.delete()
+        await send_captcha(q.message.chat, uid)
+        return
+    _captchas.pop(uid, None)
+    conn = get_db()
+    cur = conn.execute("UPDATE users SET verified = 1 WHERE user_id = ? AND verified = 0", (uid,))
+    if cur.rowcount and REG_BONUS > 0:
+        conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (REG_BONUS, uid))
+        conn.execute("INSERT INTO transactions (user_id, type, amount, description) "
+                     "VALUES (?, 'credit', ?, 'Bonus d''inscription')", (uid, REG_BONUS))
+    conn.commit()
+    conn.close()
+    await q.answer("✅ Vérifié !")
+    await q.message.delete()
+    if cur.rowcount and REG_BONUS > 0:
+        await q.message.chat.send_message(f"🎁 Tu as reçu {REG_BONUS:g} {CURRENCY} de bonus d'inscription !")
+    await q.message.chat.send_message(profile_text(user_profile(uid)), reply_markup=main_keyboard())
+
+async def bot_discount(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin : /remise @user 10"""
+    if update.effective_user.id not in ADMIN_IDS:
+        return
+    if len(context.args) < 2:
+        await update.message.reply_text("Usage : /remise @user pourcentage")
+        return
+    username = context.args[0].lstrip("@")
+    try:
+        disc = float(context.args[1].rstrip("%"))
+        assert 0 <= disc <= 100
+    except (ValueError, AssertionError):
+        await update.message.reply_text("❌ Pourcentage invalide (0 à 100)")
+        return
+    conn = get_db()
+    cur = conn.execute("UPDATE users SET discount = ? WHERE username = ?", (disc, username))
+    conn.commit()
+    conn.close()
     await update.message.reply_text(
-        f"👋 Bienvenue !\n\nClique ci-dessous pour ouvrir la boutique :",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+        f"✅ Remise de {disc:g} % pour @{username}" if cur.rowcount else f"❌ @{username} introuvable")
 
 async def bot_credit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS:
@@ -567,7 +1105,10 @@ def run_bot():
     asyncio.set_event_loop(asyncio.new_event_loop())
     application = Application.builder().token(BOT_TOKEN).build()
     application.add_handler(CommandHandler("start", bot_start))
+    application.add_handler(CommandHandler("profil", bot_start))
     application.add_handler(CommandHandler("credit", bot_credit))
+    application.add_handler(CommandHandler("remise", bot_discount))
+    application.add_handler(CallbackQueryHandler(bot_captcha_answer, pattern=r"^cap:"))
     application.run_polling(allowed_updates=Update.ALL_TYPES, stop_signals=None, drop_pending_updates=True)
 
 # ─── Démarrage (fonctionne avec gunicorn ET python app.py) ───────
