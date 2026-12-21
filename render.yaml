@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: escrow-boutique
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true
+      - key: WEBAPP_URL
+        sync: false
+      - key: PORT
+        value: 10000
