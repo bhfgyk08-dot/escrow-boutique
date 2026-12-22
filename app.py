@@ -1226,13 +1226,22 @@ def start_background():
     init_db()
     if not BOT_TOKEN:
         logger.warning("BOT_TOKEN absent : bot non démarré")
-    elif USE_WEBHOOK:
+    # Le bot n'est PAS lancé ici : gunicorn peut importer ce fichier dans son processus
+    # principal puis le copier (fork). Un thread lancé avant la copie bloque la copie.
+    # Il est donc lancé à la première requête, dans le processus qui répond (ci-dessous).
+
+@app.before_request
+def _start_bot_in_this_process():
+    if USE_WEBHOOK:
         ensure_bot()
-    else:
-        threading.Thread(target=run_bot_polling, daemon=True).start()
 
 start_background()
 
 if __name__ == "__main__":
+    if BOT_TOKEN:
+        if USE_WEBHOOK:
+            ensure_bot()
+        else:
+            threading.Thread(target=run_bot_polling, daemon=True).start()
     logger.info(f"🌐 Serveur web sur le port {PORT}")
     app.run(host="0.0.0.0", port=PORT, debug=False)
