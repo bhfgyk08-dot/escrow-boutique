@@ -1,5 +1,5 @@
 """
-Bot Telegram ESCROW (acheteur ↔ vendeur) — 100 % dans Telegram, sans site ni appli.
+Bot Telegram ESCROW SYSTEM (acheteur ↔ vendeur) — 100 % dans Telegram, en français et en anglais.
 
 Le petit serveur Flask ne sert qu'à recevoir les messages de Telegram (webhook)
 et à afficher un diagnostic sur /health. Tout le reste se passe dans le bot.
@@ -22,6 +22,7 @@ from io import BytesIO
 from flask import Flask, request, jsonify
 from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup,
                       BotCommand, MenuButtonCommands)
+from i18n import tr, K, LANGS, T
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler, MessageHandler,
                           ContextTypes, filters)
 
@@ -31,7 +32,7 @@ ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 DB_PATH = os.getenv("DB_PATH", "escrow.db")
 PUBLIC_URL = os.getenv("WEBAPP_URL", "")        # adresse publique du serveur (pour le webhook)
 CURRENCY = os.getenv("CURRENCY", "$")
-BOT_NAME = os.getenv("SHOP_NAME", "Escrow")
+BOT_NAME = os.getenv("BOT_NAME", "Escrow System")
 ESCROW_FEE = float(os.getenv("ESCROW_FEE", "0"))      # commission en %, payée par le vendeur
 MIN_WITHDRAW = float(os.getenv("MIN_WITHDRAW", "1"))
 REG_BONUS = float(os.getenv("REG_BONUS", "0"))
@@ -79,14 +80,16 @@ def tg_send(chat_id, text, markup=None):
 
 
 def notify(msgs):
-    """msgs : liste de (chat_id, texte, deal_id ou None). Envoi en arrière-plan."""
+    """msgs : liste de (chat_id, clé du texte, paramètres, deal_id ou None). Envoi en arrière-plan,
+    chaque message dans la langue de son destinataire."""
     def run():
-        for cid, txt, deal_id in msgs:
+        for cid, key, kw, deal_id in msgs:
+            lang = user_lang(cid)
             mk = None
             if deal_id:
-                mk = {"inline_keyboard": [[{"text": f"🔎 Voir la transaction #{deal_id}",
+                mk = {"inline_keyboard": [[{"text": tr(lang, "btn_view", did=deal_id),
                                             "callback_data": f"d:{deal_id}:view"}]]}
-            tg_send(cid, txt, mk)
+            tg_send(cid, tr(lang, key, **kw), mk)
     if msgs:
         threading.Thread(target=run, daemon=True).start()
 
@@ -111,6 +114,7 @@ def init_db():
             username TEXT, first_name TEXT, last_name TEXT,
             balance REAL NOT NULL DEFAULT 0,
             verified INTEGER NOT NULL DEFAULT 0,
+            lang TEXT,
             created_at TEXT DEFAULT (datetime('now'))
         );
         CREATE TABLE IF NOT EXISTS transactions (
@@ -134,7 +138,7 @@ def init_db():
             created_at TEXT DEFAULT (datetime('now')), processed_at TEXT
         );
     """)
-    for col in ("verified INTEGER NOT NULL DEFAULT 0",):  # base créée par l'ancienne version
+    for col in ("verified INTEGER NOT NULL DEFAULT 0", "lang TEXT"):  # base créée par l'ancienne version
         try:
             conn.execute(f"ALTER TABLE users ADD COLUMN {col}")
         except sqlite3.OperationalError:
@@ -146,10 +150,29 @@ def init_db():
 def upsert_user(u):
     conn = get_db()
     conn.execute(
-        "INSERT INTO users (user_id, username, first_name, last_name) VALUES (?, ?, ?, ?) "
+        "INSERT INTO users (user_id, username, first_name, last_name, lang) VALUES (?, ?, ?, ?, ?) "
         "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, "
-        "first_name=excluded.first_name, last_name=excluded.last_name",
-        (u.id, u.username or "", u.first_name or "", u.last_name or ""))
+        "first_name=excluded.first_name, last_name=excluded.last_name, lang=COALESCE(users.lang, excluded.lang)",
+        (u.id, u.username or "", u.first_name or "", u.last_name or "", detect_lang(u)))
+    conn.commit()
+    conn.close()
+
+
+def detect_lang(u):
+    """Langue de départ : celle de l'appli Telegram de la personne (français sinon anglais)."""
+    return "fr" if (getattr(u, "language_code", "") or "").lower().startswith("fr") else "en"
+
+
+def user_lang(uid):
+    conn = get_db()
+    r = conn.execute("SELECT lang FROM users WHERE user_id = ?", (uid,)).fetchone()
+    conn.close()
+    return r["lang"] if r and r["lang"] in LANGS else "fr"
+
+
+def set_lang(uid, lang):
+    conn = get_db()
+    conn.execute("UPDATE users SET lang = ? WHERE user_id = ?", (lang, uid))
     conn.commit()
     conn.close()
 
@@ -190,39 +213,40 @@ def log_tx(conn, uid, typ, amount, desc):
 # paye / livre        → litige → l'admin tranche
 # attente_*           → annulation → annule
 
-STATUS = {
-    "attente_acceptation": ("⏳", "En attente d'acceptation"),
-    "attente_paiement": ("💳", "En attente du paiement"),
-    "paye": ("🔒", "Payé — argent bloqué"),
-    "livre": ("📦", "Livré — attente de confirmation"),
-    "litige": ("⚖️", "Litige en cours"),
-    "termine": ("✅", "Terminé"),
-    "rembourse": ("↩️", "Remboursé"),
-    "annule": ("❌", "Annulé"),
-}
+STATUS_ICO = {"attente_acceptation": "⏳", "attente_paiement": "💳", "paye": "🔒", "livre": "📦",
+              "litige": "⚖️", "termine": "✅", "rembourse": "↩️", "annule": "❌"}
 
 
 class EscrowError(Exception):
-    pass
+    """Erreur affichable : clé de traduction + paramètres."""
+    def __init__(self, key, **kw):
+        super().__init__(key)
+        self.key, self.kw = key, kw
+
+    def text(self, lang):
+        return tr(lang, self.key, **self.kw)
 
 
 def fee_of(d):
     return round(d["amount"] * d["fee_percent"] / 100, 2)
 
 
+def tag_of(d):
+    return f"#{d['id']} « {E(d['title'])} »"
+
+
 def create_deal(me, role, other, title, amount, desc=""):
     other = (other or "").strip().lstrip("@").lower()
     if role not in ("acheteur", "vendeur"):
-        raise EscrowError("Rôle invalide")
+        raise EscrowError("e_role")
     conn = get_db()
     try:
         o = conn.execute("SELECT user_id FROM users WHERE LOWER(username) = ? AND (verified = 1 OR user_id IN (%s))"
                          % ",".join(str(a) for a in (ADMIN_IDS or [0])), (other,)).fetchone()
         if not o:
-            raise EscrowError(f"@{E(other)} n'a pas encore démarré ce bot. Demande-lui d'ouvrir le bot "
-                              f"et de taper /start, puis recommence.")
+            raise EscrowError("e_not_started", user="@" + E(other))
         if o["user_id"] == me:
-            raise EscrowError("Tu ne peux pas faire une transaction avec toi-même.")
+            raise EscrowError("e_self")
         buyer, seller = (me, o["user_id"]) if role == "acheteur" else (o["user_id"], me)
         cur = conn.execute("INSERT INTO deals (buyer_id, seller_id, creator_id, title, description, amount, fee_percent) "
                            "VALUES (?, ?, ?, ?, ?, ?, ?)", (buyer, seller, me, title[:120], desc[:1000], amount, ESCROW_FEE))
@@ -231,10 +255,9 @@ def create_deal(me, role, other, title, amount, desc=""):
         who = uname(conn, me)
     finally:
         conn.close()
-    notify([(o["user_id"],
-             f"🤝 <b>Nouvelle transaction escrow #{did}</b>\n\n{E(who)} te propose : <b>{E(title)}</b>\n"
-             f"💰 Montant : <b>{money(amount)}</b>\nTu es le <b>{'vendeur' if role == 'acheteur' else 'acheteur'}</b>.\n\n"
-             f"Ouvre la transaction pour accepter ou refuser.", did)])
+    notify([(o["user_id"], "n_new_deal",
+             dict(did=did, who=E(who), title=E(title), amt=money(amount),
+                  role=K("role_vendeur" if role == "acheteur" else "role_acheteur")), did)])
     return did
 
 
@@ -246,68 +269,62 @@ def deal_action(me, deal_id, action, reason=None):
         conn.execute("BEGIN IMMEDIATE")  # verrou : pas de double paiement
         d = conn.execute("SELECT * FROM deals WHERE id = ?", (deal_id,)).fetchone()
         if not d or me not in (d["buyer_id"], d["seller_id"]):
-            raise EscrowError("Transaction introuvable.")
+            raise EscrowError("e_not_found")
         is_buyer, st = me == d["buyer_id"], d["status"]
         other = d["seller_id"] if is_buyer else d["buyer_id"]
-        who, tag = E(uname(conn, me)), f"#{d['id']} « {E(d['title'])} »"
         did = d["id"]
+        base = dict(who=E(uname(conn, me)), tag=tag_of(d), amt=money(d["amount"]))
 
         def upd(status):
             conn.execute("UPDATE deals SET status=?, updated_at=datetime('now') WHERE id=?", (status, did))
 
         if action == "accept":
             if st != "attente_acceptation" or d["creator_id"] == me:
-                raise EscrowError("Action impossible à ce stade.")
+                raise EscrowError("e_impossible")
             upd("attente_paiement")
-            msgs.append((other, f"✅ {who} a accepté la transaction {tag}." +
-                         ("" if is_buyer else f"\n💳 Tu peux maintenant payer {money(d['amount'])}."), did))
+            msgs.append((other, "n_accepted" if is_buyer else "n_accepted_pay", base, did))
         elif action == "cancel":
             if st not in ("attente_acceptation", "attente_paiement"):
-                raise EscrowError("Le paiement est déjà fait : utilise « Rembourser » (vendeur) ou ouvre un litige.")
+                raise EscrowError("e_already_paid")
             upd("annule")
-            msgs.append((other, f"❌ {who} a annulé la transaction {tag}.", did))
+            msgs.append((other, "n_cancelled", base, did))
         elif action == "pay":
             if st != "attente_paiement" or not is_buyer:
-                raise EscrowError("Action impossible à ce stade.")
+                raise EscrowError("e_impossible")
             bal = conn.execute("SELECT balance FROM users WHERE user_id=?", (me,)).fetchone()["balance"]
             if bal < d["amount"]:
-                raise EscrowError(f"Solde insuffisant : il te manque {money(d['amount'] - bal)}. "
-                                  f"Recharge ton solde (bouton 💰 Mon solde).")
+                raise EscrowError("e_insufficient", missing=money(d["amount"] - bal))
             conn.execute("UPDATE users SET balance = balance - ? WHERE user_id = ?", (d["amount"], me))
-            log_tx(conn, me, "escrow_bloque", -d["amount"], f"Paiement escrow #{did} : {d['title']}")
+            log_tx(conn, me, "escrow_bloque", -d["amount"], f"#{did} {d['title']}")
             upd("paye")
-            msgs.append((other, f"🔒 {who} a payé <b>{money(d['amount'])}</b> pour {tag}.\n"
-                                f"L'argent est bloqué en escrow. Livre maintenant, puis appuie sur « 📦 J'ai livré ».", did))
+            msgs.append((other, "n_paid", base, did))
         elif action == "delivered":
             if st != "paye" or is_buyer:
-                raise EscrowError("Action impossible à ce stade.")
+                raise EscrowError("e_impossible")
             upd("livre")
-            msgs.append((other, f"📦 {who} indique avoir livré {tag}.\nVérifie, puis confirme la réception "
-                                f"(ou ouvre un litige en cas de problème).", did))
+            msgs.append((other, "n_delivered", base, did))
         elif action == "confirm":
             if st not in ("paye", "livre") or not is_buyer:
-                raise EscrowError("Action impossible à ce stade.")
+                raise EscrowError("e_impossible")
             net = _release(conn, d)
-            msgs.append((other, f"💰 {who} a confirmé la réception de {tag}.\n<b>+{money(net)}</b> sur ton solde.", did))
+            msgs.append((other, "n_confirmed", dict(base, net=money(net)), did))
         elif action == "refund":
             if st not in ("paye", "livre") or is_buyer:
-                raise EscrowError("Action impossible à ce stade.")
+                raise EscrowError("e_impossible")
             _refund(conn, d)
-            msgs.append((other, f"↩️ {who} a annulé {tag} : <b>{money(d['amount'])}</b> remboursés sur ton solde.", did))
+            msgs.append((other, "n_refunded", base, did))
         elif action == "dispute":
             if st not in ("paye", "livre"):
-                raise EscrowError("Action impossible à ce stade.")
-            reason = (reason or "Non précisé").strip()[:500]
+                raise EscrowError("e_impossible")
+            reason = (reason or "").strip()[:500] or "-"
             conn.execute("UPDATE deals SET status='litige', dispute_reason=?, dispute_by=?, updated_at=datetime('now') "
                          "WHERE id=?", (reason, me, did))
-            msgs.append((other, f"⚖️ {who} a ouvert un litige sur {tag}.\nMotif : {E(reason)}\n"
-                                f"L'administrateur va trancher.", did))
+            msgs.append((other, "n_dispute", dict(base, reason=E(reason)), did))
             for a in ADMIN_IDS:
-                msgs.append((a, f"⚖️ <b>LITIGE</b> sur {tag}\nOuvert par {who}\n"
-                                f"Acheteur : {E(uname(conn, d['buyer_id']))} · Vendeur : {E(uname(conn, d['seller_id']))}\n"
-                                f"Montant bloqué : <b>{money(d['amount'])}</b>\nMotif : {E(reason)}", did))
+                msgs.append((a, "n_dispute_admin", dict(base, reason=E(reason), buyer=E(uname(conn, d["buyer_id"])),
+                                                        seller=E(uname(conn, d["seller_id"]))), did))
         else:
-            raise EscrowError("Action inconnue.")
+            raise EscrowError("e_unknown")
         conn.commit()
         d = conn.execute("SELECT * FROM deals WHERE id = ?", (deal_id,)).fetchone()
     except Exception:
@@ -323,15 +340,14 @@ def _release(conn, d):
     fee = fee_of(d)
     net = round(d["amount"] - fee, 2)
     conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (net, d["seller_id"]))
-    log_tx(conn, d["seller_id"], "escrow_recu", net,
-           f"Escrow #{d['id']} : {d['title']}" + (f" (commission {fee:.2f})" if fee else ""))
+    log_tx(conn, d["seller_id"], "escrow_recu", net, f"#{d['id']} {d['title']}" + (f" (-{fee:.2f})" if fee else ""))
     conn.execute("UPDATE deals SET status='termine', updated_at=datetime('now') WHERE id=?", (d["id"],))
     return net
 
 
 def _refund(conn, d):
     conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (d["amount"], d["buyer_id"]))
-    log_tx(conn, d["buyer_id"], "escrow_rembourse", d["amount"], f"Remboursement escrow #{d['id']} : {d['title']}")
+    log_tx(conn, d["buyer_id"], "escrow_rembourse", d["amount"], f"#{d['id']} {d['title']}")
     conn.execute("UPDATE deals SET status='rembourse', updated_at=datetime('now') WHERE id=?", (d["id"],))
 
 
@@ -342,16 +358,16 @@ def admin_resolve(deal_id, to):
         conn.execute("BEGIN IMMEDIATE")
         d = conn.execute("SELECT * FROM deals WHERE id = ?", (deal_id,)).fetchone()
         if not d or d["status"] not in ("paye", "livre", "litige"):
-            raise EscrowError("Cette transaction n'a pas d'argent bloqué.")
-        tag = f"#{d['id']} « {E(d['title'])} »"
+            raise EscrowError("e_no_held")
+        tag = tag_of(d)
         if to == "vendeur":
             net = _release(conn, d)
-            msgs += [(d["seller_id"], f"⚖️ Décision de l'admin sur {tag} : en ta faveur. <b>+{money(net)}</b>.", d["id"]),
-                     (d["buyer_id"], f"⚖️ Décision de l'admin sur {tag} : l'argent a été versé au vendeur.", d["id"])]
+            msgs += [(d["seller_id"], "n_res_win_seller", dict(tag=tag, amt=money(net)), d["id"]),
+                     (d["buyer_id"], "n_res_lose_buyer", dict(tag=tag), d["id"])]
         else:
             _refund(conn, d)
-            msgs += [(d["buyer_id"], f"⚖️ Décision de l'admin sur {tag} : en ta faveur. <b>{money(d['amount'])}</b> remboursés.", d["id"]),
-                     (d["seller_id"], f"⚖️ Décision de l'admin sur {tag} : l'acheteur a été remboursé.", d["id"])]
+            msgs += [(d["buyer_id"], "n_res_win_buyer", dict(tag=tag, amt=money(d["amount"])), d["id"]),
+                     (d["seller_id"], "n_res_lose_seller", dict(tag=tag), d["id"])]
         conn.commit()
     except Exception:
         conn.rollback()
@@ -363,18 +379,18 @@ def admin_resolve(deal_id, to):
 
 def request_withdraw(me, amount, method, address):
     if amount < MIN_WITHDRAW:
-        raise EscrowError(f"Retrait minimum : {money(MIN_WITHDRAW)}.")
+        raise EscrowError("e_wd_min", min=money(MIN_WITHDRAW))
     conn = get_db()
     try:
         conn.execute("BEGIN IMMEDIATE")
         bal = conn.execute("SELECT balance FROM users WHERE user_id=?", (me,)).fetchone()["balance"]
         if bal < amount:
-            raise EscrowError(f"Solde insuffisant (tu as {money(bal)}).")
+            raise EscrowError("e_wd_bal", bal=money(bal))
         conn.execute("UPDATE users SET balance = balance - ? WHERE user_id = ?", (amount, me))
         cur = conn.execute("INSERT INTO withdrawals (user_id, amount, method, address) VALUES (?, ?, ?, ?)",
                            (me, amount, method, address[:200]))
         wid = cur.lastrowid
-        log_tx(conn, me, "retrait", -amount, f"Demande de retrait #{wid} ({method})")
+        log_tx(conn, me, "retrait", -amount, f"#{wid} ({method})")
         conn.commit()
         who = uname(conn, me)
     except Exception:
@@ -382,9 +398,8 @@ def request_withdraw(me, amount, method, address):
         raise
     finally:
         conn.close()
-    notify([(a, f"💸 <b>Demande de retrait #{wid}</b>\n{E(who)} : <b>{money(amount)}</b>\n"
-                f"Méthode : {E(method)}\nAdresse : <code>{E(address)}</code>\n\n"
-                f"À traiter : ⚙️ Admin → 💸 Retraits.", None) for a in ADMIN_IDS])
+    notify([(a, "n_wd_admin", dict(wid=wid, who=E(who), amt=money(amount), method=E(method), addr=E(address)), None)
+            for a in ADMIN_IDS])
     return wid
 
 
@@ -394,20 +409,19 @@ def admin_withdrawal(wid, action):
         conn.execute("BEGIN IMMEDIATE")
         w = conn.execute("SELECT * FROM withdrawals WHERE id = ? AND status = 'en_attente'", (wid,)).fetchone()
         if not w:
-            raise EscrowError("Retrait déjà traité ou introuvable.")
+            raise EscrowError("e_wd_done")
         conn.execute("UPDATE withdrawals SET status=?, processed_at=datetime('now') WHERE id=?", (action, wid))
         if action == "refuse":
             conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (w["amount"], w["user_id"]))
-            log_tx(conn, w["user_id"], "credit", w["amount"], f"Retrait #{wid} refusé : montant recrédité")
+            log_tx(conn, w["user_id"], "retrait_refuse", w["amount"], f"#{wid}")
         conn.commit()
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
-    notify([(w["user_id"],
-             f"✅ Ton retrait #{wid} de <b>{money(w['amount'])}</b> a été envoyé ({E(w['method'])})." if action == "paye"
-             else f"❌ Ton retrait #{wid} a été refusé. <b>{money(w['amount'])}</b> recrédités sur ton solde.", None)])
+    kw = dict(wid=wid, amt=money(w["amount"]), method=E(w["method"]))
+    notify([(w["user_id"], "n_wd_paid" if action == "paye" else "n_wd_refused", kw, None)])
 
 
 def admin_credit(target, amount):
@@ -420,105 +434,101 @@ def admin_credit(target, amount):
         else:
             u = conn.execute("SELECT * FROM users WHERE LOWER(username) = ?", (t.lower(),)).fetchone()
         if not u:
-            raise EscrowError(f"{E(target)} introuvable : la personne doit d'abord taper /start dans le bot.")
+            raise EscrowError("e_credit_nf", target=E(str(target)))
         conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, u["user_id"]))
-        log_tx(conn, u["user_id"], "credit", amount, "Recharge par l'admin")
+        log_tx(conn, u["user_id"], "credit", amount, "")
         conn.commit()
         new = conn.execute("SELECT balance FROM users WHERE user_id = ?", (u["user_id"],)).fetchone()["balance"]
         name = uname(conn, u["user_id"])
     finally:
         conn.close()
-    notify([(u["user_id"], f"💰 Ton solde a été rechargé de <b>{money(amount)}</b>.\nNouveau solde : <b>{money(new)}</b>", None)])
+    notify([(u["user_id"], "n_credited", dict(amt=money(amount), new=money(new)), None)])
     return name, new
 
 
 # ─── Affichage dans le bot ───────────────────────────────────────
 
-BTN_NEW, BTN_LIST, BTN_BAL, BTN_WD, BTN_HELP, BTN_ADMIN = (
-    "🤝 Nouvelle transaction", "📋 Mes transactions", "💰 Mon solde", "💸 Retirer", "❓ Aide", "⚙️ Admin")
-MENU_BUTTONS = {BTN_NEW, BTN_LIST, BTN_BAL, BTN_WD, BTN_HELP, BTN_ADMIN}
-WD_METHODS = ["USDT TRC20", "USDT ERC20", "USDT BEP20", "Autre"]
+MENU_KEYS = ("b_new", "b_list", "b_bal", "b_wd", "b_help", "b_lang", "b_admin")
+MENU_LOOKUP = {T[lg][k]: k for lg in LANGS for k in MENU_KEYS}   # texte du bouton (fr ou en) → action
+WD_METHODS = ["USDT TRC20", "USDT ERC20", "USDT BEP20", None]  # None = « Autre / Other »
 
 
-def main_menu(uid):
-    rows = [[BTN_NEW, BTN_LIST], [BTN_BAL, BTN_WD], [BTN_HELP]]
+def main_menu(uid, lang):
+    b = lambda k: tr(lang, k)
+    rows = [[b("b_new"), b("b_list")], [b("b_bal"), b("b_wd")], [b("b_help"), b("b_lang")]]
     if uid in ADMIN_IDS:
-        rows[2].append(BTN_ADMIN)
+        rows.append([b("b_admin")])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 
-def links_markup():
-    row = [InlineKeyboardButton(t, url=u) for t, u in
-           (("🆘 Support", SUPPORT_URL), ("💬 Chat", CHAT_URL), ("📰 Actualités", NEWS_URL)) if u]
+def links_markup(lang):
+    row = [InlineKeyboardButton(tr(lang, k), url=u) for k, u in
+           (("l_support", SUPPORT_URL), ("l_chat", CHAT_URL), ("l_news", NEWS_URL)) if u]
     return InlineKeyboardMarkup([row]) if row else None
 
 
-def deal_card(d, me):
-    """Texte + boutons d'une transaction, selon le rôle de la personne et l'état."""
+def lang_markup():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🇫🇷 Français", callback_data="lang:fr"),
+                                  InlineKeyboardButton("🇬🇧 English", callback_data="lang:en")]])
+
+
+def deal_card(d, me, lang):
+    """Texte + boutons d'une transaction, selon le rôle de la personne, l'état et la langue."""
+    t = lambda k, **kw: tr(lang, k, **kw)
     conn = get_db()
     buyer, seller = uname(conn, d["buyer_id"]), uname(conn, d["seller_id"])
     conn.close()
     role = "acheteur" if me == d["buyer_id"] else "vendeur" if me == d["seller_id"] else "admin"
-    other = seller if role == "acheteur" else buyer
-    ico, label = STATUS.get(d["status"], ("", d["status"]))
+    other = E(seller if role == "acheteur" else buyer)
     fee = fee_of(d)
-    lines = [f"🤝 <b>Transaction #{d['id']}</b>", f"📦 {E(d['title'])}"]
+    amt = money(d["amount"])
+    lines = [t("c_title", did=d["id"]), f"📦 {E(d['title'])}"]
     if d["description"]:
         lines.append(f"📝 {E(d['description'])}")
-    lines += [f"💰 Montant : <b>{money(d['amount'])}</b>",
-              f"🛒 Acheteur : {E(buyer)}", f"🏷 Vendeur : {E(seller)}"]
+    lines += [t("c_amount", amt=amt), t("c_buyer", u=E(buyer)), t("c_seller", u=E(seller))]
     if fee:
-        lines.append(f"Commission {d['fee_percent']:g} % : {money(fee)} → le vendeur reçoit {money(d['amount'] - fee)}")
-    lines.append(f"\nÉtat : {ico} <b>{label}</b>")
+        lines.append(t("c_fee", p=f"{d['fee_percent']:g}", fee=money(fee), net=money(d["amount"] - fee)))
+    lines.append("\n" + t("c_state", ico=STATUS_ICO.get(d["status"], ""), label=t("st_" + d["status"])))
 
     did, st = d["id"], d["status"]
-    B = lambda t, a: InlineKeyboardButton(t, callback_data=f"d:{did}:{a}")
+    B = lambda k, a, **kw: InlineKeyboardButton(t(k, **kw), callback_data=f"d:{did}:{a}")
     rows, hint = [], ""
     if role in ("acheteur", "vendeur"):
         if st == "attente_acceptation":
             if d["creator_id"] == me:
-                hint = f"⏳ En attente que {E(other)} accepte."
-                rows = [[B("❌ Annuler", "cancel")]]
+                hint = t("h_wait_accept", other=other)
+                rows = [[B("k_cancel", "cancel")]]
             else:
-                hint = "Vérifie bien les conditions avant d'accepter."
-                rows = [[B("✅ Accepter", "accept"), B("❌ Refuser", "cancel")]]
+                hint = t("h_check")
+                rows = [[B("k_accept", "accept"), B("k_refuse", "cancel")]]
         elif st == "attente_paiement":
             if role == "acheteur":
-                hint = f"💳 Paie {money(d['amount'])} depuis ton solde : l'argent sera bloqué et le vendeur ne le recevra qu'après ta confirmation."
-                rows = [[B(f"🔒 Payer {money(d['amount'])}", "pay")], [B("❌ Annuler", "cancel")]]
+                hint = t("h_pay", amt=amt)
+                rows = [[B("k_pay", "pay", amt=amt)], [B("k_cancel", "cancel")]]
             else:
-                hint = f"⏳ En attente du paiement de {E(other)}. Ne livre rien avant que l'argent soit bloqué."
-                rows = [[B("❌ Annuler", "cancel")]]
+                hint = t("h_wait_pay", other=other)
+                rows = [[B("k_cancel", "cancel")]]
         elif st in ("paye", "livre"):
             if role == "vendeur":
-                hint = ("🔒 L'argent est bloqué. Livre maintenant, puis appuie sur « J'ai livré »." if st == "paye"
-                        else f"📦 Livraison signalée. En attente de la confirmation de {E(other)}.")
-                rows = ([[B("📦 J'ai livré", "delivered")]] if st == "paye" else []) + \
-                       [[B("↩️ Rembourser l'acheteur", "refund"), B("⚖️ Litige", "dispute")]]
+                hint = t("h_seller_paid") if st == "paye" else t("h_seller_delivered", other=other)
+                rows = ([[B("k_delivered", "delivered")]] if st == "paye" else []) + \
+                       [[B("k_refund", "refund"), B("k_dispute_s", "dispute")]]
             else:
-                hint = ("📦 Le vendeur dit avoir livré. Vérifie bien avant de confirmer : l'argent lui sera versé."
-                        if st == "livre" else "🔒 Ton argent est bloqué en sécurité. Confirme seulement quand tu as tout reçu.")
-                rows = [[B("✅ J'ai bien reçu — libérer l'argent", "confirm")], [B("⚖️ Ouvrir un litige", "dispute")]]
+                hint = t("h_buyer_delivered") if st == "livre" else t("h_buyer_paid")
+                rows = [[B("k_confirm", "confirm")], [B("k_dispute", "dispute")]]
         elif st == "litige":
-            hint = f"⚖️ L'administrateur va trancher.\nMotif : {E(d['dispute_reason'] or '')}"
+            hint = t("h_dispute", reason=E(d["dispute_reason"] or ""))
     if role == "admin" and st in ("paye", "livre", "litige"):
-        rows = [[InlineKeyboardButton("💰 Payer le vendeur", callback_data=f"a:res:{did}:vendeur"),
-                 InlineKeyboardButton("↩️ Rembourser l'acheteur", callback_data=f"a:res:{did}:acheteur")]]
+        rows = [[InlineKeyboardButton(t("k_pay_seller"), callback_data=f"a:res:{did}:vendeur"),
+                 InlineKeyboardButton(t("k_refund"), callback_data=f"a:res:{did}:acheteur")]]
         if d["dispute_reason"]:
-            hint = f"Motif du litige : {E(d['dispute_reason'])}"
-    rows.append([InlineKeyboardButton("🔄 Actualiser", callback_data=f"d:{did}:view")])
+            hint = t("h_admin_reason", reason=E(d["dispute_reason"]))
+    rows.append([B("k_refresh", "view")])
     text = "\n".join(lines) + (f"\n\n{hint}" if hint else "")
     return text, InlineKeyboardMarkup(rows)
 
 
-CONFIRM_TEXT = {
-    "pay": "Payer {amt} ? L'argent sera retiré de ton solde et bloqué jusqu'à ta confirmation.",
-    "confirm": "Confirmer la réception ? L'argent sera versé au vendeur. C'est définitif.",
-    "refund": "Rembourser l'acheteur et annuler la transaction ?",
-    "cancel": "Annuler cette transaction ?",
-    "delivered": "Confirmer que tu as livré ?",
-    "accept": "Accepter cette transaction ?",
-}
+CONFIRM_ACTIONS = ("pay", "confirm", "refund", "cancel", "delivered", "accept")
 
 
 async def reply(update, text, markup=None, edit=False):
@@ -534,19 +544,18 @@ async def reply(update, text, markup=None, edit=False):
                                              disable_web_page_preview=True)
 
 
-def welcome_text(uid):
+def welcome_text(uid, lang):
     u = get_user(uid)
     bal = u["balance"] if u else 0
-    fee = f" Commission : {ESCROW_FEE:g} % (payée par le vendeur)." if ESCROW_FEE else ""
-    return (f"🔒 <b>{E(BOT_NAME)}</b> — paiement sécurisé entre acheteur et vendeur\n\n"
-            f"🆔 Ton ID : <code>{uid}</code>\n💰 Solde : <b>{money(bal)}</b>\n\n"
-            f"<b>Comment ça marche :</b>\n"
-            f"1. Crée une transaction avec le @ de l'autre personne\n"
-            f"2. Elle accepte, puis l'acheteur paie : l'argent est <b>bloqué</b>\n"
-            f"3. Le vendeur livre\n"
-            f"4. L'acheteur confirme → le vendeur reçoit l'argent\n"
-            f"En cas de problème, un litige est tranché par l'admin.{fee}\n\n"
-            f"Utilise les boutons en bas 👇")
+    fee = tr(lang, "fee_line", p=f"{ESCROW_FEE:g}") if ESCROW_FEE else ""
+    return tr(lang, "welcome", name=E(BOT_NAME), uid=uid, bal=money(bal), fee=fee)
+
+
+async def send_welcome(chat, uid, lang):
+    await chat.send_message(welcome_text(uid, lang), parse_mode="HTML", reply_markup=main_menu(uid, lang))
+    lm = links_markup(lang)
+    if lm:
+        await chat.send_message(tr(lang, "links"), reply_markup=lm)
 
 
 # ─── Captcha anti-robot ──────────────────────────────────────────
@@ -584,8 +593,7 @@ async def send_captcha(chat, uid):
     opts = list(opts)
     random.shuffle(opts)
     kb = [[InlineKeyboardButton(o, callback_data=f"cap:{o}") for o in opts[i:i + 4]] for i in (0, 4)]
-    await chat.send_photo(photo=make_captcha_image(code),
-                          caption="🤖 Vérification : choisis le nombre affiché sur l'image",
+    await chat.send_photo(photo=make_captcha_image(code), caption=tr(user_lang(uid), "captcha"),
                           reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -608,26 +616,33 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
     uid = update.effective_user.id
-    await update.effective_chat.send_message(welcome_text(uid), parse_mode="HTML", reply_markup=main_menu(uid))
-    lm = links_markup()
-    if lm:
-        await update.effective_chat.send_message("Liens utiles :", reply_markup=lm)
+    await send_welcome(update.effective_chat, uid, user_lang(uid))
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-    await update.effective_chat.send_message("Opération annulée.", reply_markup=main_menu(update.effective_user.id))
+    uid = update.effective_user.id
+    lang = user_lang(uid)
+    await update.effective_chat.send_message(tr(lang, "cancelled_op"), reply_markup=main_menu(uid, lang))
+
+
+async def cmd_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    context.user_data.clear()
+    await reply(update, tr(user_lang(update.effective_user.id), "lang_ask"), lang_markup())
 
 
 async def on_captcha(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     uid = q.from_user.id
+    lang = user_lang(uid)
     expected = _captchas.get(uid)
     if expected is None:
-        await q.answer("Tape /start pour recommencer")
+        await q.answer(tr(lang, "cap_restart"))
         return
     if q.data.split(":", 1)[1] != expected:
-        await q.answer("❌ Mauvais nombre, réessaie", show_alert=True)
+        await q.answer(tr(lang, "cap_wrong"), show_alert=True)
         try:
             await q.message.delete()
         except Exception:
@@ -639,18 +654,18 @@ async def on_captcha(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cur = conn.execute("UPDATE users SET verified = 1 WHERE user_id = ? AND verified = 0", (uid,))
     if cur.rowcount and REG_BONUS > 0:
         conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (REG_BONUS, uid))
-        log_tx(conn, uid, "credit", REG_BONUS, "Bonus d'inscription")
+        log_tx(conn, uid, "bonus", REG_BONUS, "")
     conn.commit()
     conn.close()
-    await q.answer("✅ Vérifié !")
+    await q.answer(tr(lang, "cap_ok"))
     try:
         await q.message.delete()
     except Exception:
         pass
-    await q.message.chat.send_message(welcome_text(uid), parse_mode="HTML", reply_markup=main_menu(uid))
+    await send_welcome(q.message.chat, uid, lang)
 
 
-async def show_balance(update, context):
+async def show_balance(update, context, lang):
     uid = update.effective_user.id
     conn = get_db()
     u = conn.execute("SELECT balance FROM users WHERE user_id=?", (uid,)).fetchone()
@@ -658,75 +673,65 @@ async def show_balance(update, context):
     held = conn.execute("SELECT COALESCE(SUM(amount),0) FROM deals WHERE buyer_id=? AND status IN ('paye','livre','litige')",
                         (uid,)).fetchone()[0]
     conn.close()
-    lines = [f"💰 <b>Ton solde : {money(u['balance'] if u else 0)}</b>"]
+    lines = [tr(lang, "bal_title", amt=money(u["balance"] if u else 0))]
     if held:
-        lines.append(f"🔒 Bloqué en escrow (tes achats en cours) : {money(held)}")
-    lines.append("\n<b>Recharger :</b>")
-    lines.append(E(RECHARGE_INFO) if RECHARGE_INFO else
-                 "Envoie tes USDT ou ton ticket Transcash à l'administrateur, avec la preuve de paiement. "
-                 "Il rechargera ton solde.")
-    lines.append(f"Donne-lui ton ID : <code>{uid}</code>")
+        lines.append(tr(lang, "bal_held", amt=money(held)))
+    lines.append(tr(lang, "bal_recharge"))
+    lines.append(E(RECHARGE_INFO) if RECHARGE_INFO else tr(lang, "bal_recharge_default"))
+    lines.append(tr(lang, "bal_id", uid=uid))
     if txs:
-        lines.append("\n<b>Dernières opérations :</b>")
-        for t in txs:
-            sign = "+" if t["amount"] > 0 else ""
-            lines.append(f"• {t['created_at'][:10]} · {E(t['description'] or t['type'])} · <b>{sign}{t['amount']:.2f}</b>")
-    await reply(update, "\n".join(lines), links_markup())
+        lines.append(tr(lang, "bal_last"))
+        for x in txs:
+            sign = "+" if x["amount"] > 0 else ""
+            label = tr(lang, "tx_" + x["type"])
+            ref = f" {E(x['description'])}" if x["description"] else ""
+            lines.append(f"• {x['created_at'][:10]} · {label}{ref} · <b>{sign}{x['amount']:.2f}</b>")
+    await reply(update, "\n".join(lines), links_markup(lang))
 
 
-async def show_deals(update, context, edit=False):
+async def show_deals(update, context, lang, edit=False):
     uid = update.effective_user.id
     conn = get_db()
     rows = conn.execute("SELECT * FROM deals WHERE buyer_id=? OR seller_id=? ORDER BY updated_at DESC LIMIT 15",
                         (uid, uid)).fetchall()
     conn.close()
     if not rows:
-        await reply(update, "📋 Tu n'as encore aucune transaction.\nAppuie sur « 🤝 Nouvelle transaction » pour commencer.")
+        await reply(update, tr(lang, "deals_none"))
         return
     kb = []
     for d in rows:
-        ico = STATUS.get(d["status"], ("•", ""))[0]
-        role = "achat" if d["buyer_id"] == uid else "vente"
-        kb.append([InlineKeyboardButton(f"{ico} #{d['id']} · {d['title'][:22]} · {d['amount']:.2f} ({role})",
-                                        callback_data=f"d:{d['id']}:view")])
-    await reply(update, "📋 <b>Tes transactions</b> (les plus récentes en haut) :", InlineKeyboardMarkup(kb), edit=edit)
+        role = tr(lang, "buy" if d["buyer_id"] == uid else "sell")
+        kb.append([InlineKeyboardButton(f"{STATUS_ICO.get(d['status'], '•')} #{d['id']} · {d['title'][:22]} · "
+                                        f"{d['amount']:.2f} ({role})", callback_data=f"d:{d['id']}:view")])
+    await reply(update, tr(lang, "deals_title"), InlineKeyboardMarkup(kb), edit=edit)
 
 
-async def start_new_deal(update, context):
+async def start_new_deal(update, context, lang):
     context.user_data.clear()
-    context.user_data["flow"] = "deal"
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🛒 J'achète", callback_data="nd:role:acheteur"),
-                                InlineKeyboardButton("📦 Je vends", callback_data="nd:role:vendeur")],
-                               [InlineKeyboardButton("Annuler", callback_data="nd:cancel")]])
-    await reply(update, "🤝 <b>Nouvelle transaction</b>\n\nTu es l'acheteur ou le vendeur ?", kb)
+    context.user_data.update(flow="deal", step="role")
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(tr(lang, "k_buy"), callback_data="nd:role:acheteur"),
+                                InlineKeyboardButton(tr(lang, "k_sell"), callback_data="nd:role:vendeur")],
+                               [InlineKeyboardButton(tr(lang, "k_cancel_plain"), callback_data="nd:cancel")]])
+    await reply(update, tr(lang, "nd_start"), kb)
 
 
-async def start_withdraw(update, context):
+async def start_withdraw(update, context, lang):
     context.user_data.clear()
     u = get_user(update.effective_user.id)
     bal = u["balance"] if u else 0
     if bal < MIN_WITHDRAW:
-        await reply(update, f"💸 Ton solde est de {money(bal)}. Le retrait minimum est de {money(MIN_WITHDRAW)}.")
+        await reply(update, tr(lang, "wd_low", bal=money(bal), min=money(MIN_WITHDRAW)))
         return
     context.user_data.update(flow="wd", step="amount")
-    await reply(update, f"💸 <b>Retrait</b>\nSolde disponible : <b>{money(bal)}</b>\n\n"
-                        f"Combien veux-tu retirer ? (minimum {money(MIN_WITHDRAW)})\nEnvoie le montant, ou /annuler.")
+    await reply(update, tr(lang, "wd_start", bal=money(bal), min=money(MIN_WITHDRAW)))
 
 
-async def show_help(update, context):
-    await reply(update,
-                "❓ <b>Aide</b>\n\n"
-                "• <b>Nouvelle transaction</b> : tu choisis si tu achètes ou vends, tu donnes le @ de l'autre "
-                "personne, l'objet et le montant. L'autre personne doit avoir démarré ce bot.\n"
-                "• L'acheteur paie avec son <b>solde</b> : l'argent est bloqué, personne ne peut le toucher.\n"
-                "• Le vendeur livre, l'acheteur confirme → le vendeur est payé.\n"
-                "• Problème ? « Ouvrir un litige » : l'admin décide.\n"
-                "• <b>Mon solde</b> : voir ton solde et comment recharger.\n"
-                "• <b>Retirer</b> : demander l'envoi de ton argent (USDT).\n\n"
-                "Commandes : /start (menu), /annuler (arrêter une saisie)", links_markup())
+async def show_help(update, context, lang=None):
+    lang = lang or user_lang(update.effective_user.id)
+    await reply(update, tr(lang, "help"), links_markup(lang))
 
 
-async def show_admin(update, context, edit=False):
+async def show_admin(update, context, lang, edit=False):
     if update.effective_user.id not in ADMIN_IDS:
         return
     conn = get_db()
@@ -737,18 +742,15 @@ async def show_admin(update, context, edit=False):
     wds = conn.execute("SELECT COUNT(*) c, COALESCE(SUM(amount),0) s FROM withdrawals WHERE status='en_attente'").fetchone()
     total = conn.execute("SELECT COALESCE(SUM(balance),0) FROM users").fetchone()[0]
     conn.close()
-    text = (f"⚙️ <b>Administration</b>\n\n👥 Utilisateurs : {users}\n"
-            f"🔒 Bloqué en escrow : {money(held['s'])} ({held['c']} transaction(s))\n"
-            f"✅ Escrows terminés : {done['c']} · commissions : {money(done['f'])}\n"
-            f"💰 Total des soldes clients : {money(total)}\n"
-            f"⚖️ Litiges ouverts : {disp}\n💸 Retraits à payer : {wds['c']} ({money(wds['s'])})\n\n"
-            f"Recharger un client : bouton ci-dessous, ou <code>/credit @pseudo montant</code>")
+    t = lambda k, **kw: tr(lang, k, **kw)
+    text = t("adm", users=users, held=money(held["s"]), heldn=held["c"], done=done["c"], fees=money(done["f"]),
+             total=money(total), disp=disp, wdn=wds["c"], wds=money(wds["s"]))
     kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"⚖️ Litiges ({disp})", callback_data="a:disputes"),
-         InlineKeyboardButton(f"💸 Retraits ({wds['c']})", callback_data="a:wds")],
-        [InlineKeyboardButton("🔒 En cours", callback_data="a:active"),
-         InlineKeyboardButton("➕ Recharger un client", callback_data="a:credit")],
-        [InlineKeyboardButton("🔄 Actualiser", callback_data="a:home")]])
+        [InlineKeyboardButton(t("k_disputes", n=disp), callback_data="a:disputes"),
+         InlineKeyboardButton(t("k_wds", n=wds["c"]), callback_data="a:wds")],
+        [InlineKeyboardButton(t("k_active"), callback_data="a:active"),
+         InlineKeyboardButton(t("k_credit"), callback_data="a:credit")],
+        [InlineKeyboardButton(t("k_refresh"), callback_data="a:home")]])
     await reply(update, text, kb, edit=edit)
 
 
@@ -756,23 +758,28 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
     uid = update.effective_user.id
+    lang = user_lang(uid)
+    t = lambda k, **kw: tr(lang, k, **kw)
     txt = (update.message.text or "").strip()
 
-    # Boutons du menu principal : ils interrompent toute saisie en cours
-    if txt in MENU_BUTTONS:
+    # Boutons du menu principal (français ou anglais) : ils interrompent toute saisie en cours
+    action = MENU_LOOKUP.get(txt)
+    if action:
         context.user_data.clear()
-        if txt == BTN_NEW:
-            return await start_new_deal(update, context)
-        if txt == BTN_LIST:
-            return await show_deals(update, context)
-        if txt == BTN_BAL:
-            return await show_balance(update, context)
-        if txt == BTN_WD:
-            return await start_withdraw(update, context)
-        if txt == BTN_HELP:
-            return await show_help(update, context)
-        if txt == BTN_ADMIN:
-            return await show_admin(update, context)
+        if action == "b_new":
+            return await start_new_deal(update, context, lang)
+        if action == "b_list":
+            return await show_deals(update, context, lang)
+        if action == "b_bal":
+            return await show_balance(update, context, lang)
+        if action == "b_wd":
+            return await start_withdraw(update, context, lang)
+        if action == "b_help":
+            return await show_help(update, context, lang)
+        if action == "b_lang":
+            return await reply(update, t("lang_ask"), lang_markup())
+        if action == "b_admin":
+            return await show_admin(update, context, lang)
 
     ud = context.user_data
     flow, step = ud.get("flow"), ud.get("step")
@@ -781,51 +788,50 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if step == "cp":
             m = re.fullmatch(r"(?:https?://)?(?:t\.me/|@)?([A-Za-z0-9_]{3,32})/?", txt.strip())
             if not m:
-                return await reply(update, "Envoie le @ de l'autre personne, par exemple <code>@pseudo</code>.")
+                return await reply(update, t("nd_bad_user"))
             ud.update(cp=m.group(1), step="title")
-            return await reply(update, "📦 Quel est l'objet de la transaction ?\n(ex. « Compte Netflix 1 an », « Logo », « iPhone 13 »)")
+            return await reply(update, t("nd_title"))
         if step == "title":
             if len(txt) < 2:
-                return await reply(update, "Décris l'objet en quelques mots.")
+                return await reply(update, t("nd_title_short"))
             ud.update(title=txt[:120], step="amount")
-            return await reply(update, f"💰 Quel est le montant (en {CURRENCY}) ?")
+            return await reply(update, t("nd_amount", cur=CURRENCY))
         if step == "amount":
             amt = parse_amount(txt)
             if not amt:
-                return await reply(update, "Envoie un montant valide, par exemple <code>50</code> ou <code>12.5</code>.")
+                return await reply(update, t("nd_bad_amount"))
             ud.update(amount=amt, step="confirm")
             role = ud["role"]
             fee = round(amt * ESCROW_FEE / 100, 2)
-            recap = (f"🧾 <b>Récapitulatif</b>\n\nTu es : <b>{role}</b>\n"
-                     f"{'Vendeur' if role == 'acheteur' else 'Acheteur'} : @{E(ud['cp'])}\n"
-                     f"Objet : {E(ud['title'])}\nMontant : <b>{money(amt)}</b>")
+            recap = t("nd_recap", role=t("role_" + role),
+                      otherrole=t("Role_vendeur" if role == "acheteur" else "Role_acheteur"),
+                      cp=E(ud["cp"]), title=E(ud["title"]), amt=money(amt))
             if fee:
-                recap += f"\nCommission {ESCROW_FEE:g} % (vendeur) : {money(fee)}"
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Créer la transaction", callback_data="nd:ok"),
-                                        InlineKeyboardButton("❌ Annuler", callback_data="nd:cancel")]])
+                recap += t("nd_recap_fee", p=f"{ESCROW_FEE:g}", fee=money(fee))
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton(t("k_create"), callback_data="nd:ok"),
+                                        InlineKeyboardButton(t("k_cancel"), callback_data="nd:cancel")]])
             return await reply(update, recap, kb)
         if step == "role":
-            return await reply(update, "Choisis d'abord « J'achète » ou « Je vends » avec les boutons ci-dessus.")
+            return await reply(update, t("nd_pick_role"))
 
     if flow == "wd":
         if step == "amount":
             amt = parse_amount(txt)
             if not amt:
-                return await reply(update, "Envoie un montant valide, par exemple <code>50</code>.")
+                return await reply(update, t("wd_bad_amount"))
             ud.update(amount=amt, step="method")
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton(m, callback_data=f"wd:m:{i}")]
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton(m or t("k_other_method"), callback_data=f"wd:m:{i}")]
                                        for i, m in enumerate(WD_METHODS)] +
-                                      [[InlineKeyboardButton("Annuler", callback_data="wd:cancel")]])
-            return await reply(update, f"Retrait de <b>{money(amt)}</b>. Par quel moyen ?", kb)
+                                      [[InlineKeyboardButton(t("k_cancel_plain"), callback_data="wd:cancel")]])
+            return await reply(update, t("wd_method", amt=money(amt)), kb)
         if step == "addr":
             if len(txt) < 6:
-                return await reply(update, "Envoie ton adresse de réception complète.")
+                return await reply(update, t("wd_addr_short"))
             ud.update(address=txt[:200], step="confirm")
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Confirmer le retrait", callback_data="wd:ok"),
-                                        InlineKeyboardButton("❌ Annuler", callback_data="wd:cancel")]])
-            return await reply(update, f"💸 <b>Confirme ton retrait</b>\n\nMontant : <b>{money(ud['amount'])}</b>\n"
-                                       f"Moyen : {E(ud['method'])}\nAdresse : <code>{E(ud['address'])}</code>\n\n"
-                                       f"⚠️ Vérifie bien l'adresse : un envoi à une mauvaise adresse est perdu.", kb)
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton(t("k_wd_confirm"), callback_data="wd:ok"),
+                                        InlineKeyboardButton(t("k_cancel"), callback_data="wd:cancel")]])
+            return await reply(update, t("wd_confirm", amt=money(ud["amount"]), method=E(ud["method"]),
+                                         addr=E(ud["address"])), kb)
 
     if flow == "dispute":
         did = ud.get("deal")
@@ -833,23 +839,23 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             d = deal_action(uid, did, "dispute", txt)
         except EscrowError as e:
-            return await reply(update, f"❌ {e}")
-        text, kb = deal_card(d, uid)
-        return await reply(update, "⚖️ Litige ouvert. L'administrateur a été prévenu.\n\n" + text, kb)
+            return await reply(update, f"❌ {e.text(lang)}")
+        text, kb = deal_card(d, uid, lang)
+        return await reply(update, t("dp_opened") + text, kb)
 
     if flow == "credit" and uid in ADMIN_IDS:
         parts = txt.split()
         amt = parse_amount(parts[-1]) if len(parts) >= 2 else None
         if not amt:
-            return await reply(update, "Format : <code>@pseudo montant</code> (ex. <code>@jean 50</code>), ou /annuler.")
+            return await reply(update, t("adm_credit_fmt"))
         context.user_data.clear()
         try:
             name, new = admin_credit(parts[0], amt)
         except EscrowError as e:
-            return await reply(update, f"❌ {e}")
-        return await reply(update, f"✅ {E(name)} rechargé de <b>{money(amt)}</b>. Nouveau solde : <b>{money(new)}</b>")
+            return await reply(update, f"❌ {e.text(lang)}")
+        return await reply(update, t("adm_credited", name=E(name), amt=money(amt), new=money(new)))
 
-    await update.effective_chat.send_message("Utilise les boutons du menu 👇", reply_markup=main_menu(uid))
+    await update.effective_chat.send_message(t("use_menu"), reply_markup=main_menu(uid, lang))
 
 
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -860,57 +866,72 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = q.from_user.id
     data = q.data
     ud = context.user_data
+    lang = user_lang(uid)
+    t = lambda k, **kw: tr(lang, k, **kw)
+
+    # ── Choix de la langue
+    if data.startswith("lang:"):
+        new = data.split(":")[1]
+        if new in LANGS:
+            set_lang(uid, new)
+            context.user_data.clear()
+            await q.answer(tr(new, "lang_set"))
+            await reply(update, tr(new, "lang_set"), edit=True)
+            return await send_welcome(update.effective_chat, uid, new)
+        return await q.answer()
 
     # ── Création de transaction
     if data.startswith("nd:"):
         if data == "nd:cancel":
             context.user_data.clear()
-            await q.answer("Annulé")
-            return await reply(update, "Création annulée.", edit=True)
+            await q.answer(t("toast_cancelled"))
+            return await reply(update, t("nd_cancelled"), edit=True)
         if data.startswith("nd:role:"):
-            ud.update(flow="deal", role=data.split(":")[2], step="cp")
+            role = data.split(":")[2]
+            if role not in ("acheteur", "vendeur"):
+                return await q.answer()
+            ud.update(flow="deal", role=role, step="cp")
             await q.answer()
-            who = "du vendeur" if ud["role"] == "acheteur" else "de l'acheteur"
-            return await reply(update, f"Tu es <b>{ud['role']}</b>.\n\n👤 Envoie le @ {who} (ex. <code>@pseudo</code>).\n"
-                                       f"⚠️ Cette personne doit avoir démarré ce bot.", edit=True)
+            return await reply(update, t("nd_role", role=t("role_" + role),
+                                         who=t("of_seller" if role == "acheteur" else "of_buyer")), edit=True)
         if data == "nd:ok":
             if ud.get("flow") != "deal" or ud.get("step") != "confirm":
-                await q.answer("Cette création a expiré, recommence.", show_alert=True)
+                await q.answer(t("nd_expired"), show_alert=True)
                 return
             await q.answer()
             try:
                 did = create_deal(uid, ud["role"], ud["cp"], ud["title"], ud["amount"])
             except EscrowError as e:
                 context.user_data.clear()
-                return await reply(update, f"❌ {e}", edit=True)
+                return await reply(update, f"❌ {e.text(lang)}", edit=True)
             context.user_data.clear()
             conn = get_db()
             d = conn.execute("SELECT * FROM deals WHERE id=?", (did,)).fetchone()
             conn.close()
-            text, kb = deal_card(d, uid)
-            return await reply(update, "✅ Transaction créée, l'autre personne a été prévenue.\n\n" + text, kb, edit=True)
+            text, kb = deal_card(d, uid, lang)
+            return await reply(update, t("nd_created") + text, kb, edit=True)
 
     # ── Retrait
     if data.startswith("wd:"):
         if data == "wd:cancel":
             context.user_data.clear()
-            await q.answer("Annulé")
-            return await reply(update, "Retrait annulé.", edit=True)
+            await q.answer(t("toast_cancelled"))
+            return await reply(update, t("wd_cancelled"), edit=True)
         if data.startswith("wd:m:") and ud.get("flow") == "wd":
-            ud.update(method=WD_METHODS[int(data.split(":")[2])], step="addr")
+            i = int(data.split(":")[2])
+            ud.update(method=WD_METHODS[i] or t("k_other_method"), step="addr")
             await q.answer()
-            return await reply(update, f"Moyen : <b>{E(ud['method'])}</b>\n\n📨 Envoie ton adresse de réception.", edit=True)
+            return await reply(update, t("wd_addr", method=E(ud["method"])), edit=True)
         if data == "wd:ok" and ud.get("flow") == "wd" and ud.get("step") == "confirm":
             await q.answer()
             try:
                 wid = request_withdraw(uid, ud["amount"], ud["method"], ud["address"])
             except EscrowError as e:
                 context.user_data.clear()
-                return await reply(update, f"❌ {e}", edit=True)
+                return await reply(update, f"❌ {e.text(lang)}", edit=True)
             context.user_data.clear()
-            return await reply(update, f"✅ Demande de retrait #{wid} envoyée à l'administrateur.\n"
-                                       f"Le montant est réservé sur ton solde ; tu seras prévenu dès l'envoi.", edit=True)
-        await q.answer("Ce retrait a expiré, recommence.", show_alert=True)
+            return await reply(update, t("wd_sent", wid=wid), edit=True)
+        await q.answer(t("wd_expired"), show_alert=True)
         return
 
     # ── Actions sur une transaction : d:<id>:<action>[:y]
@@ -922,31 +943,29 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         d = conn.execute("SELECT * FROM deals WHERE id=?", (did,)).fetchone()
         conn.close()
         if not d or (uid not in (d["buyer_id"], d["seller_id"]) and uid not in ADMIN_IDS):
-            await q.answer("Transaction introuvable", show_alert=True)
+            await q.answer(t("deal_nf"), show_alert=True)
             return
         if action == "view":
             await q.answer()
-            text, kb = deal_card(d, uid)
+            text, kb = deal_card(d, uid, lang)
             return await reply(update, text, kb, edit=True)
         if action == "dispute":
             ud.clear()
             ud.update(flow="dispute", deal=did)
             await q.answer()
-            return await reply(update, f"⚖️ <b>Litige sur la transaction #{did}</b>\n\nExplique le problème en un message "
-                                       f"(l'argent reste bloqué et l'admin décidera). Ou /annuler.")
-        if action in CONFIRM_TEXT and not confirmed:
+            return await reply(update, t("dp_ask", did=did))
+        if action in CONFIRM_ACTIONS and not confirmed:
             await q.answer()
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Oui, confirmer", callback_data=f"d:{did}:{action}:y"),
-                                        InlineKeyboardButton("↩️ Retour", callback_data=f"d:{did}:view")]])
-            return await reply(update, f"#{did} « {E(d['title'])} »\n\n" +
-                               CONFIRM_TEXT[action].format(amt=money(d["amount"])), kb, edit=True)
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton(t("k_yes_confirm"), callback_data=f"d:{did}:{action}:y"),
+                                        InlineKeyboardButton(t("k_back"), callback_data=f"d:{did}:view")]])
+            return await reply(update, f"{tag_of(d)}\n\n" + t("cf_" + action, amt=money(d["amount"])), kb, edit=True)
         try:
             d = deal_action(uid, did, action)
         except EscrowError as e:
-            await q.answer(str(e)[:190], show_alert=True)
+            await q.answer(e.text(lang)[:190], show_alert=True)
             return
-        await q.answer("✅ " + STATUS[d["status"]][1])
-        text, kb = deal_card(d, uid)
+        await q.answer("✅ " + t("st_" + d["status"]))
+        text, kb = deal_card(d, uid, lang)
         return await reply(update, text, kb, edit=True)
 
     # ── Administration
@@ -954,13 +973,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts = data.split(":")
         if parts[1] == "home":
             await q.answer()
-            return await show_admin(update, context, edit=True)
+            return await show_admin(update, context, lang, edit=True)
         if parts[1] == "credit":
             ud.clear()
             ud.update(flow="credit")
             await q.answer()
-            return await reply(update, "➕ <b>Recharger un client</b>\nEnvoie : <code>@pseudo montant</code> "
-                                       "(ex. <code>@jean 50</code>) ou <code>ID montant</code>. /annuler pour arrêter.")
+            return await reply(update, t("adm_credit_ask"))
         if parts[1] in ("disputes", "active"):
             await q.answer()
             conn = get_db()
@@ -970,29 +988,29 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             rows = conn.execute(sql).fetchall()
             conn.close()
             if not rows:
-                return await reply(update, "Aucun litige 👍" if parts[1] == "disputes" else "Aucune transaction en cours.")
-            kb = [[InlineKeyboardButton(f"{STATUS[d['status']][0]} #{d['id']} · {d['title'][:22]} · {d['amount']:.2f}",
-                                        callback_data=f"d:{d['id']}:view")] for d in rows]
-            return await reply(update, "⚖️ Litiges à trancher :" if parts[1] == "disputes" else "🔒 Transactions en cours :",
+                return await reply(update, t("adm_no_disputes" if parts[1] == "disputes" else "adm_no_active"))
+            kb = [[InlineKeyboardButton(f"{STATUS_ICO.get(d['status'], '•')} #{d['id']} · {d['title'][:22]} · "
+                                        f"{d['amount']:.2f}", callback_data=f"d:{d['id']}:view")] for d in rows]
+            return await reply(update, t("adm_disputes_t" if parts[1] == "disputes" else "adm_active_t"),
                                InlineKeyboardMarkup(kb))
         if parts[1] == "res":
             did, to = int(parts[2]), parts[3]
             if len(parts) < 5:
                 await q.answer()
-                kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Oui", callback_data=f"a:res:{did}:{to}:y"),
-                                            InlineKeyboardButton("↩️ Retour", callback_data=f"d:{did}:view")]])
-                return await reply(update, f"#{did} : " + ("verser l'argent bloqué au <b>vendeur</b> ?" if to == "vendeur"
-                                                          else "<b>rembourser l'acheteur</b> ?"), kb, edit=True)
+                kb = InlineKeyboardMarkup([[InlineKeyboardButton(t("k_yes"), callback_data=f"a:res:{did}:{to}:y"),
+                                            InlineKeyboardButton(t("k_back"), callback_data=f"d:{did}:view")]])
+                return await reply(update, t("adm_res_seller_q" if to == "vendeur" else "adm_res_buyer_q", did=did),
+                                   kb, edit=True)
             try:
                 admin_resolve(did, to)
             except EscrowError as e:
-                await q.answer(str(e)[:190], show_alert=True)
+                await q.answer(e.text(lang)[:190], show_alert=True)
                 return
-            await q.answer("✅ Décision appliquée")
+            await q.answer(t("adm_res_ok"))
             conn = get_db()
             d = conn.execute("SELECT * FROM deals WHERE id=?", (did,)).fetchone()
             conn.close()
-            text, kb = deal_card(d, uid)
+            text, kb = deal_card(d, uid, lang)
             return await reply(update, text, kb, edit=True)
         if parts[1] == "wds":
             await q.answer()
@@ -1001,44 +1019,46 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             items = [(w, uname(conn, w["user_id"])) for w in rows]
             conn.close()
             if not items:
-                return await reply(update, "Aucun retrait en attente.")
+                return await reply(update, t("adm_no_wd"))
             for w, who in items:
-                kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Payé", callback_data=f"a:wd:{w['id']}:paye"),
-                                            InlineKeyboardButton("❌ Refuser", callback_data=f"a:wd:{w['id']}:refuse")]])
-                await reply(update, f"💸 <b>Retrait #{w['id']}</b>\n{E(who)} : <b>{money(w['amount'])}</b>\n"
-                                    f"Moyen : {E(w['method'])}\nAdresse : <code>{E(w['address'])}</code>", kb)
+                kb = InlineKeyboardMarkup([[InlineKeyboardButton(t("k_paid"), callback_data=f"a:wd:{w['id']}:paye"),
+                                            InlineKeyboardButton(t("k_refuse"), callback_data=f"a:wd:{w['id']}:refuse")]])
+                await reply(update, t("adm_wd_item", wid=w["id"], who=E(who), amt=money(w["amount"]),
+                                      method=E(w["method"]), addr=E(w["address"])), kb)
             return
         if parts[1] == "wd":
             wid, act = int(parts[2]), parts[3]
             if len(parts) < 5:
                 await q.answer()
-                kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Oui", callback_data=f"a:wd:{wid}:{act}:y"),
-                                            InlineKeyboardButton("↩️ Non", callback_data="a:wds")]])
-                return await reply(update, f"Retrait #{wid} : " + ("confirmer que tu as <b>envoyé le paiement</b> ?" if act == "paye"
-                                                                  else "<b>refuser</b> et recréditer le client ?"), kb, edit=True)
+                kb = InlineKeyboardMarkup([[InlineKeyboardButton(t("k_yes"), callback_data=f"a:wd:{wid}:{act}:y"),
+                                            InlineKeyboardButton(t("k_no"), callback_data="a:wds")]])
+                return await reply(update, t("adm_wd_paid_q" if act == "paye" else "adm_wd_refuse_q", wid=wid),
+                                   kb, edit=True)
             try:
                 admin_withdrawal(wid, act)
             except EscrowError as e:
-                await q.answer(str(e)[:190], show_alert=True)
+                await q.answer(e.text(lang)[:190], show_alert=True)
                 return
-            await q.answer("✅ Fait")
-            return await reply(update, f"Retrait #{wid} : " + ("marqué comme payé ✅" if act == "paye" else "refusé, client recrédité ❌"),
-                               edit=True)
+            await q.answer(t("adm_wd_toast"))
+            return await reply(update, t("adm_wd_paid" if act == "paye" else "adm_wd_refused", wid=wid), edit=True)
 
     await q.answer()
 
 
 async def cmd_credit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Admin : /credit @pseudo montant"""
-    if update.effective_user.id not in ADMIN_IDS:
+    uid = update.effective_user.id
+    if uid not in ADMIN_IDS:
         return
+    lang = user_lang(uid)
     if len(context.args) < 2 or not parse_amount(context.args[1]):
-        return await reply(update, "Usage : <code>/credit @pseudo montant</code>")
+        return await reply(update, tr(lang, "credit_usage"))
+    amt = parse_amount(context.args[1])
     try:
-        name, new = admin_credit(context.args[0], parse_amount(context.args[1]))
+        name, new = admin_credit(context.args[0], amt)
     except EscrowError as e:
-        return await reply(update, f"❌ {e}")
-    await reply(update, f"✅ {E(name)} rechargé de <b>{money(parse_amount(context.args[1]))}</b>. Nouveau solde : <b>{money(new)}</b>")
+        return await reply(update, f"❌ {e.text(lang)}")
+    await reply(update, tr(lang, "adm_credited", name=E(name), amt=money(amt), new=money(new)))
 
 
 async def on_error(update, context):
@@ -1052,6 +1072,7 @@ def build_bot_application(with_updater: bool):
     application = b.build()
     application.add_handler(CommandHandler(["start", "menu"], cmd_start))
     application.add_handler(CommandHandler(["annuler", "cancel"], cmd_cancel))
+    application.add_handler(CommandHandler(["langue", "language", "lang"], cmd_lang))
     application.add_handler(CommandHandler("credit", cmd_credit))
     application.add_handler(CommandHandler(["aide", "help"], show_help))
     application.add_handler(CallbackQueryHandler(on_captcha, pattern=r"^cap:"))
@@ -1062,10 +1083,34 @@ def build_bot_application(with_updater: bool):
 
 
 async def setup_bot_profile(bot):
-    """Commandes du menu Telegram + suppression de l'ancien bouton d'application."""
-    await bot.set_my_commands([BotCommand("start", "Menu principal"), BotCommand("annuler", "Annuler la saisie en cours"),
-                               BotCommand("aide", "Comment ça marche")])
-    await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    """Nom « Escrow System », commandes et descriptions en anglais (par défaut) et en français."""
+    async def safe(coro, what):
+        try:
+            await coro
+        except Exception as e:
+            logger.warning(f"Profil du bot ({what}) non mis à jour : {e!r}")
+
+    # Le nom ne se change que s'il est différent (Telegram limite ces changements)
+    try:
+        if (await bot.get_my_name()).name != BOT_NAME:
+            await safe(bot.set_my_name(BOT_NAME), "nom")
+    except Exception as e:
+        logger.warning(f"Nom du bot non vérifié : {e!r}")
+    for lang, code in (("en", None), ("fr", "fr")):
+        cmds = [BotCommand("start", tr(lang, "cmd_start")),
+                BotCommand("cancel" if lang == "en" else "annuler", tr(lang, "cmd_cancel")),
+                BotCommand("help" if lang == "en" else "aide", tr(lang, "cmd_help")),
+                BotCommand("language" if lang == "en" else "langue", tr(lang, "cmd_lang"))]
+        await safe(bot.set_my_commands(cmds, language_code=code), f"commandes {lang}")
+        desc, short = tr(lang, "desc", name=BOT_NAME), tr(lang, "short_desc")
+        try:
+            if (await bot.get_my_description(language_code=code)).description != desc:
+                await safe(bot.set_my_description(desc, language_code=code), f"description {lang}")
+            if (await bot.get_my_short_description(language_code=code)).short_description != short:
+                await safe(bot.set_my_short_description(short, language_code=code), f"description courte {lang}")
+        except Exception as e:
+            logger.warning(f"Descriptions non vérifiées : {e!r}")
+    await safe(bot.set_chat_menu_button(menu_button=MenuButtonCommands()), "bouton menu")
 
 
 # ─── Démarrage : polling (local) ou webhook (serveur) ────────────
@@ -1142,7 +1187,7 @@ def _start_bot_in_this_process():
 
 @app.route("/")
 def index():
-    return "Bot escrow en ligne. Ouvre-le dans Telegram.", 200, {"Content-Type": "text/plain; charset=utf-8"}
+    return "Escrow System bot online. Open it in Telegram.", 200, {"Content-Type": "text/plain; charset=utf-8"}
 
 
 @app.route(WEBHOOK_PATH, methods=["POST"])
