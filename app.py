@@ -1180,7 +1180,9 @@ def ensure_bot():
 
 @app.route(WEBHOOK_PATH, methods=["POST"])
 def telegram_webhook():
-    if request.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
+    ok_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token") == WEBHOOK_SECRET
+    logger.info(f"📩 Webhook reçu (clé {'ok' if ok_secret else 'INCORRECTE'})")
+    if not ok_secret:
         return "forbidden", 403
     ensure_bot()
     if not _bot["ready"].wait(45):
@@ -1195,7 +1197,22 @@ def telegram_webhook():
 
 @app.route("/health")
 def health():
-    return jsonify({"ok": True, "bot_ready": _bot["ready"].is_set(), "mode": "webhook" if USE_WEBHOOK else "polling"})
+    ensure_bot()
+    out = {"ok": True, "bot_ready": _bot["ready"].is_set(), "mode": "webhook" if USE_WEBHOOK else "polling"}
+    if USE_WEBHOOK and _bot["ready"].wait(20):
+        try:
+            info = asyncio.run_coroutine_threadsafe(_bot["app"].bot.get_webhook_info(), _bot["loop"]).result(15)
+            out.update(webhook_ok=info.url == WEBAPP_URL.rstrip("/") + WEBHOOK_PATH, webhook_set=bool(info.url),
+                       pending=info.pending_update_count, last_error=info.last_error_message,
+                       last_error_date=str(info.last_error_date) if info.last_error_date else None)
+            if not info.url:  # webhook supprimé (ex. par une ancienne version) : on le remet
+                asyncio.run_coroutine_threadsafe(_bot["app"].bot.set_webhook(
+                    url=WEBAPP_URL.rstrip("/") + WEBHOOK_PATH, secret_token=WEBHOOK_SECRET,
+                    allowed_updates=Update.ALL_TYPES), _bot["loop"]).result(15)
+                out["webhook_reset"] = True
+        except Exception as e:
+            out["webhook_error"] = repr(e)
+    return jsonify(out)
 
 # ─── Démarrage (fonctionne avec gunicorn ET python app.py) ───────
 
