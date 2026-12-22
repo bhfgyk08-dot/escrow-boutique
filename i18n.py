@@ -188,7 +188,7 @@ T = {
                 "• <b>Mon solde</b> : voir ton solde et comment recharger.\n"
                 "• <b>Retirer</b> : demander l'envoi de ton argent (USDT).\n"
                 "• <b>👥 Parrainage</b> : ton lien pour inviter tes contacts et gagner un bonus.\n"
-                "• <b>🌐 Langue</b> : passer en anglais.\n\n"
+                "• <b>🌐 Langue</b> : changer de langue (8 langues).\n\n"
                 "Commandes : /start (menu), /annuler (arrêter une saisie), /langue",
         # Administration
         "adm": "⚙️ <b>Administration</b>\n\n👥 Utilisateurs : {users}\n"
@@ -395,7 +395,7 @@ T = {
                 "• <b>My balance</b>: see your balance and how to top up.\n"
                 "• <b>Withdraw</b>: request your money to be sent (USDT).\n"
                 "• <b>👥 Referral</b>: your link to invite contacts and earn a bonus.\n"
-                "• <b>🌐 Language</b>: switch to French.\n\n"
+                "• <b>🌐 Language</b>: change language (8 languages).\n\n"
                 "Commands: /start (menu), /cancel (stop an entry), /language",
         "adm": "⚙️ <b>Administration</b>\n\n👥 Users: {users}\n"
                "🔒 Locked in escrow: {held} ({heldn} deal(s))\n"
@@ -442,8 +442,15 @@ class K:
 
 
 def tr(lang, key, **kw):
-    table = T.get(lang) or T["fr"]
-    s = table.get(key) or T["fr"].get(key) or key
+    table = T.get(lang) or T["en"]
+    # Texte manquant dans une langue : français pour le français, sinon anglais
+    s = table.get(key) or (T["fr"] if lang == "fr" else T["en"]).get(key) or T["fr"].get(key) or key
     if kw:
         s = s.format(**{k: (tr(lang, v.key) if isinstance(v, K) else v) for k, v in kw.items()})
     return s
+
+
+# ─── Langues supplémentaires (espagnol, portugais, russe, arabe, turc, chinois) ───
+from i18n_more import MORE, LANG_LABELS  # noqa: E402
+T.update(MORE)
+LANGS = tuple(LANG_LABELS)

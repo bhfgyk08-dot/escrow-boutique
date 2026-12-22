@@ -24,7 +24,7 @@ from io import BytesIO
 from flask import Flask, request, jsonify
 from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup,
                       BotCommand, MenuButtonCommands)
-from i18n import tr, K, LANGS, T
+from i18n import tr, K, LANGS, LANG_LABELS
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler, MessageHandler,
                           ContextTypes, filters)
 
@@ -201,8 +201,9 @@ def upsert_user(u):
 
 
 def detect_lang(u):
-    """Langue de départ : celle de l'appli Telegram de la personne (français sinon anglais)."""
-    return "fr" if (getattr(u, "language_code", "") or "").lower().startswith("fr") else "en"
+    """Langue de départ : celle de l'appli Telegram de la personne si le bot la parle, sinon anglais."""
+    code = (getattr(u, "language_code", "") or "").lower().split("-")[0]
+    return code if code in LANGS else "en"
 
 
 def user_lang(uid):
@@ -523,7 +524,7 @@ def admin_credit(target, amount):
 # ─── Affichage dans le bot ───────────────────────────────────────
 
 MENU_KEYS = ("b_new", "b_list", "b_bal", "b_wd", "b_ref", "b_help", "b_lang", "b_admin")
-MENU_LOOKUP = {T[lg][k]: k for lg in LANGS for k in MENU_KEYS}   # texte du bouton (fr ou en) → action
+MENU_LOOKUP = {tr(lg, k): k for lg in LANGS for k in MENU_KEYS}   # texte du bouton (fr ou en) → action
 WD_METHODS = ["USDT TRC20", "USDT ERC20", "USDT BEP20", None]  # None = « Autre / Other »
 
 
@@ -542,8 +543,8 @@ def links_markup(lang):
 
 
 def lang_markup():
-    return InlineKeyboardMarkup([[InlineKeyboardButton("🇫🇷 Français", callback_data="lang:fr"),
-                                  InlineKeyboardButton("🇬🇧 English", callback_data="lang:en")]])
+    btns = [InlineKeyboardButton(label, callback_data=f"lang:{code}") for code, label in LANG_LABELS.items()]
+    return InlineKeyboardMarkup([btns[i:i + 2] for i in range(0, len(btns), 2)])
 
 
 def deal_card(d, me, lang):
@@ -1246,11 +1247,12 @@ async def setup_bot_profile(bot):
             await safe(bot.set_my_name(BOT_NAME), "nom")
     except Exception as e:
         logger.warning(f"Nom du bot non vérifié : {e!r}")
-    for lang, code in (("en", None), ("fr", "fr")):
+    for lang, code in [("en", None)] + [(lg, lg) for lg in LANGS]:
+        fr = lang == "fr"
         cmds = [BotCommand("start", tr(lang, "cmd_start")),
-                BotCommand("cancel" if lang == "en" else "annuler", tr(lang, "cmd_cancel")),
-                BotCommand("help" if lang == "en" else "aide", tr(lang, "cmd_help")),
-                BotCommand("language" if lang == "en" else "langue", tr(lang, "cmd_lang"))]
+                BotCommand("annuler" if fr else "cancel", tr(lang, "cmd_cancel")),
+                BotCommand("aide" if fr else "help", tr(lang, "cmd_help")),
+                BotCommand("langue" if fr else "language", tr(lang, "cmd_lang"))]
         await safe(bot.set_my_commands(cmds, language_code=code), f"commandes {lang}")
         desc, short = tr(lang, "desc", name=BOT_NAME), tr(lang, "short_desc")
         try:
