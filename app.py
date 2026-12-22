@@ -17,6 +17,8 @@ import hashlib
 import threading
 import time as _time
 import urllib.request
+import urllib.parse
+import urllib.error
 from io import BytesIO
 
 from flask import Flask, request, jsonify
@@ -36,6 +38,8 @@ BOT_NAME = os.getenv("BOT_NAME", "Escrow System")
 ESCROW_FEE = float(os.getenv("ESCROW_FEE", "0"))      # commission en %, payée par le vendeur
 MIN_WITHDRAW = float(os.getenv("MIN_WITHDRAW", "1"))
 REG_BONUS = float(os.getenv("REG_BONUS", "0"))
+REF_BONUS = float(os.getenv("REF_BONUS", "1"))        # bonus du parrain quand un filleul termine sa 1re transaction
+REF_MIN_DEAL = float(os.getenv("REF_MIN_DEAL", "10"))  # montant minimum de cette transaction (anti-triche)
 SUPPORT_URL = os.getenv("SUPPORT_URL", "")
 CHAT_URL = os.getenv("CHAT_URL", "")
 NEWS_URL = os.getenv("NEWS_URL", "")
@@ -64,6 +68,12 @@ def parse_amount(txt: str):
 
 # ─── Envoi de messages hors du bot (notifications) ───────────────
 
+def tg_api(method, payload):
+    req = urllib.request.Request(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
+                                 data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req, timeout=15).read() or b"{}")
+
+
 def tg_send(chat_id, text, markup=None):
     if not BOT_TOKEN:
         return
@@ -71,12 +81,43 @@ def tg_send(chat_id, text, markup=None):
     if markup:
         payload["reply_markup"] = markup
     try:
-        req = urllib.request.Request(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                                     data=json.dumps(payload).encode(),
-                                     headers={"Content-Type": "application/json"})
-        urllib.request.urlopen(req, timeout=10).read()
+        tg_api("sendMessage", payload)
     except Exception as e:
         logger.error(f"Notification échouée ({chat_id}) : {e}")
+
+
+def broadcast(admin_id, from_chat, message_id):
+    """Copie un message de l'admin à tous les utilisateurs, en arrière-plan (≈ 20 messages/seconde)."""
+    def run():
+        conn = get_db()
+        ids = [r[0] for r in conn.execute("SELECT user_id FROM users WHERE verified = 1 OR user_id IN (%s)"
+                                          % ",".join(str(a) for a in (ADMIN_IDS or [0])))]
+        conn.close()
+        ok = fail = 0
+        for cid in ids:
+            if cid == admin_id:
+                continue
+            for attempt in (1, 2):
+                try:
+                    tg_api("copyMessage", {"chat_id": cid, "from_chat_id": from_chat, "message_id": message_id})
+                    ok += 1
+                    break
+                except urllib.error.HTTPError as e:
+                    if e.code == 429 and attempt == 1:  # trop rapide : Telegram demande d'attendre
+                        try:
+                            wait = json.loads(e.read()).get("parameters", {}).get("retry_after", 5)
+                        except Exception:
+                            wait = 5
+                        _time.sleep(wait + 1)
+                        continue
+                    fail += 1
+                    break
+                except Exception:
+                    fail += 1
+                    break
+            _time.sleep(0.05)
+        tg_send(admin_id, tr(user_lang(admin_id), "bc_done", ok=ok, fail=fail))
+    threading.Thread(target=run, daemon=True).start()
 
 
 def notify(msgs):
@@ -138,7 +179,8 @@ def init_db():
             created_at TEXT DEFAULT (datetime('now')), processed_at TEXT
         );
     """)
-    for col in ("verified INTEGER NOT NULL DEFAULT 0", "lang TEXT"):  # base créée par l'ancienne version
+    for col in ("verified INTEGER NOT NULL DEFAULT 0", "lang TEXT", "referrer_id INTEGER",
+                "ref_paid INTEGER NOT NULL DEFAULT 0"):  # base créée par l'ancienne version
         try:
             conn.execute(f"ALTER TABLE users ADD COLUMN {col}")
         except sqlite3.OperationalError:
@@ -173,6 +215,17 @@ def user_lang(uid):
 def set_lang(uid, lang):
     conn = get_db()
     conn.execute("UPDATE users SET lang = ? WHERE user_id = ?", (lang, uid))
+    conn.commit()
+    conn.close()
+
+
+def set_referrer(uid, ref):
+    """Enregistre le parrain d'un NOUVEL utilisateur (pas encore passé par le captcha)."""
+    if ref == uid:
+        return
+    conn = get_db()
+    conn.execute("UPDATE users SET referrer_id = ? WHERE user_id = ? AND referrer_id IS NULL AND verified = 0 "
+                 "AND EXISTS (SELECT 1 FROM users WHERE user_id = ?)", (ref, uid, ref))
     conn.commit()
     conn.close()
 
@@ -308,6 +361,7 @@ def deal_action(me, deal_id, action, reason=None):
                 raise EscrowError("e_impossible")
             net = _release(conn, d)
             msgs.append((other, "n_confirmed", dict(base, net=money(net)), did))
+            msgs += _ref_reward(conn, d)
         elif action == "refund":
             if st not in ("paye", "livre") or is_buyer:
                 raise EscrowError("e_impossible")
@@ -345,6 +399,25 @@ def _release(conn, d):
     return net
 
 
+def _ref_reward(conn, d):
+    """Verse le bonus au parrain de l'acheteur et/ou du vendeur, une seule fois par filleul,
+    si la transaction terminée atteint le minimum et ne se fait pas avec son propre parrain."""
+    msgs = []
+    if REF_BONUS <= 0 or d["amount"] < REF_MIN_DEAL:
+        return msgs
+    for uid, other in ((d["buyer_id"], d["seller_id"]), (d["seller_id"], d["buyer_id"])):
+        u = conn.execute("SELECT referrer_id, ref_paid FROM users WHERE user_id = ?", (uid,)).fetchone()
+        if not u or not u["referrer_id"] or u["ref_paid"] or u["referrer_id"] == other:
+            continue
+        ref = u["referrer_id"]
+        who = uname(conn, uid)
+        conn.execute("UPDATE users SET ref_paid = 1 WHERE user_id = ?", (uid,))
+        conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (REF_BONUS, ref))
+        log_tx(conn, ref, "parrainage", REF_BONUS, who)
+        msgs.append((ref, "n_ref_reward", dict(amt=money(REF_BONUS), who=E(who)), None))
+    return msgs
+
+
 def _refund(conn, d):
     conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (d["amount"], d["buyer_id"]))
     log_tx(conn, d["buyer_id"], "escrow_rembourse", d["amount"], f"#{d['id']} {d['title']}")
@@ -364,6 +437,7 @@ def admin_resolve(deal_id, to):
             net = _release(conn, d)
             msgs += [(d["seller_id"], "n_res_win_seller", dict(tag=tag, amt=money(net)), d["id"]),
                      (d["buyer_id"], "n_res_lose_buyer", dict(tag=tag), d["id"])]
+            msgs += _ref_reward(conn, d)
         else:
             _refund(conn, d)
             msgs += [(d["buyer_id"], "n_res_win_buyer", dict(tag=tag, amt=money(d["amount"])), d["id"]),
@@ -448,16 +522,16 @@ def admin_credit(target, amount):
 
 # ─── Affichage dans le bot ───────────────────────────────────────
 
-MENU_KEYS = ("b_new", "b_list", "b_bal", "b_wd", "b_help", "b_lang", "b_admin")
+MENU_KEYS = ("b_new", "b_list", "b_bal", "b_wd", "b_ref", "b_help", "b_lang", "b_admin")
 MENU_LOOKUP = {T[lg][k]: k for lg in LANGS for k in MENU_KEYS}   # texte du bouton (fr ou en) → action
 WD_METHODS = ["USDT TRC20", "USDT ERC20", "USDT BEP20", None]  # None = « Autre / Other »
 
 
 def main_menu(uid, lang):
     b = lambda k: tr(lang, k)
-    rows = [[b("b_new"), b("b_list")], [b("b_bal"), b("b_wd")], [b("b_help"), b("b_lang")]]
+    rows = [[b("b_new"), b("b_list")], [b("b_bal"), b("b_wd")], [b("b_ref"), b("b_help")], [b("b_lang")]]
     if uid in ADMIN_IDS:
-        rows.append([b("b_admin")])
+        rows[3].append(b("b_admin"))
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 
@@ -613,6 +687,12 @@ async def guard(update: Update, context) -> bool:
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
+    u = update.effective_user
+    if u and context.args and update.effective_chat and update.effective_chat.type == "private":
+        m = re.fullmatch(r"ref_(\d+)", context.args[0])
+        if m:
+            upsert_user(u)
+            set_referrer(u.id, int(m.group(1)))
     if not await guard(update, context):
         return
     uid = update.effective_user.id
@@ -652,11 +732,16 @@ async def on_captcha(update: Update, context: ContextTypes.DEFAULT_TYPE):
     _captchas.pop(uid, None)
     conn = get_db()
     cur = conn.execute("UPDATE users SET verified = 1 WHERE user_id = ? AND verified = 0", (uid,))
-    if cur.rowcount and REG_BONUS > 0:
+    first = cur.rowcount > 0
+    if first and REG_BONUS > 0:
         conn.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (REG_BONUS, uid))
         log_tx(conn, uid, "bonus", REG_BONUS, "")
+    ref = conn.execute("SELECT referrer_id FROM users WHERE user_id = ?", (uid,)).fetchone()["referrer_id"] if first else None
+    who = uname(conn, uid)
     conn.commit()
     conn.close()
+    if ref:
+        notify([(ref, "n_ref_joined", dict(who=E(who), amt=money(REF_BONUS), min=money(REF_MIN_DEAL)), None)])
     await q.answer(tr(lang, "cap_ok"))
     try:
         await q.message.delete()
@@ -726,6 +811,45 @@ async def start_withdraw(update, context, lang):
     await reply(update, tr(lang, "wd_start", bal=money(bal), min=money(MIN_WITHDRAW)))
 
 
+async def show_ref(update, context, lang):
+    uid = update.effective_user.id
+    link = f"https://t.me/{context.bot.username}?start=ref_{uid}"
+    conn = get_db()
+    n = conn.execute("SELECT COUNT(*) FROM users WHERE referrer_id = ? AND verified = 1", (uid,)).fetchone()[0]
+    paid = conn.execute("SELECT COUNT(*) FROM users WHERE referrer_id = ? AND ref_paid = 1", (uid,)).fetchone()[0]
+    earned = conn.execute("SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE user_id = ? AND type = 'parrainage'",
+                          (uid,)).fetchone()[0]
+    conn.close()
+    text = tr(lang, "ref", link=link, bonus=money(REF_BONUS), min=money(REF_MIN_DEAL), n=n, paid=paid,
+              earned=money(earned))
+    share = "https://t.me/share/url?" + urllib.parse.urlencode({"url": link, "text": tr(lang, "ref_share", name=BOT_NAME)})
+    await reply(update, text, InlineKeyboardMarkup([[InlineKeyboardButton(tr(lang, "k_share"), url=share)]]))
+
+
+async def prepare_broadcast(update, context, lang):
+    """L'admin vient d'envoyer le message à diffuser : on demande confirmation."""
+    conn = get_db()
+    n = conn.execute("SELECT COUNT(*) FROM users WHERE (verified = 1 OR user_id IN (%s)) AND user_id != ?"
+                     % ",".join(str(a) for a in (ADMIN_IDS or [0])), (update.effective_user.id,)).fetchone()[0]
+    conn.close()
+    context.user_data.update(flow="bc", step="confirm", bc_chat=update.effective_chat.id,
+                             bc_msg=update.message.message_id, bc_n=n)
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(tr(lang, "k_bc_send", n=n), callback_data="a:bcgo")],
+                               [InlineKeyboardButton(tr(lang, "k_cancel"), callback_data="a:bccancel")]])
+    await update.message.reply_text(tr(lang, "bc_confirm", n=n), parse_mode="HTML", reply_markup=kb)
+
+
+async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Photo / vidéo / fichier : seulement utile pour la diffusion de l'admin."""
+    if not await guard(update, context):
+        return
+    uid = update.effective_user.id
+    lang = user_lang(uid)
+    if uid in ADMIN_IDS and context.user_data.get("flow") == "bc":
+        return await prepare_broadcast(update, context, lang)
+    await update.effective_chat.send_message(tr(lang, "use_menu"), reply_markup=main_menu(uid, lang))
+
+
 async def show_help(update, context, lang=None):
     lang = lang or user_lang(update.effective_user.id)
     await reply(update, tr(lang, "help"), links_markup(lang))
@@ -741,15 +865,17 @@ async def show_admin(update, context, lang, edit=False):
     disp = conn.execute("SELECT COUNT(*) FROM deals WHERE status='litige'").fetchone()[0]
     wds = conn.execute("SELECT COUNT(*) c, COALESCE(SUM(amount),0) s FROM withdrawals WHERE status='en_attente'").fetchone()
     total = conn.execute("SELECT COALESCE(SUM(balance),0) FROM users").fetchone()[0]
+    refs = conn.execute("SELECT COUNT(*) FROM users WHERE ref_paid = 1").fetchone()[0]
     conn.close()
     t = lambda k, **kw: tr(lang, k, **kw)
     text = t("adm", users=users, held=money(held["s"]), heldn=held["c"], done=done["c"], fees=money(done["f"]),
-             total=money(total), disp=disp, wdn=wds["c"], wds=money(wds["s"]))
+             total=money(total), disp=disp, wdn=wds["c"], wds=money(wds["s"]), refs=refs)
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton(t("k_disputes", n=disp), callback_data="a:disputes"),
          InlineKeyboardButton(t("k_wds", n=wds["c"]), callback_data="a:wds")],
         [InlineKeyboardButton(t("k_active"), callback_data="a:active"),
          InlineKeyboardButton(t("k_credit"), callback_data="a:credit")],
+        [InlineKeyboardButton(t("k_bc"), callback_data="a:bc")],
         [InlineKeyboardButton(t("k_refresh"), callback_data="a:home")]])
     await reply(update, text, kb, edit=edit)
 
@@ -774,6 +900,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await show_balance(update, context, lang)
         if action == "b_wd":
             return await start_withdraw(update, context, lang)
+        if action == "b_ref":
+            return await show_ref(update, context, lang)
         if action == "b_help":
             return await show_help(update, context, lang)
         if action == "b_lang":
@@ -783,6 +911,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     ud = context.user_data
     flow, step = ud.get("flow"), ud.get("step")
+
+    if flow == "bc" and uid in ADMIN_IDS:
+        return await prepare_broadcast(update, context, lang)
 
     if flow == "deal":
         if step == "cp":
@@ -974,6 +1105,23 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if parts[1] == "home":
             await q.answer()
             return await show_admin(update, context, lang, edit=True)
+        if parts[1] == "bc":
+            ud.clear()
+            ud.update(flow="bc", step="msg")
+            await q.answer()
+            return await reply(update, t("bc_ask"))
+        if parts[1] == "bccancel":
+            ud.clear()
+            await q.answer(t("toast_cancelled"))
+            return await reply(update, t("bc_cancelled"), edit=True)
+        if parts[1] == "bcgo":
+            if ud.get("flow") != "bc" or ud.get("step") != "confirm":
+                return await q.answer(t("bc_expired"), show_alert=True)
+            chat, msg, n = ud["bc_chat"], ud["bc_msg"], ud.get("bc_n", 0)
+            ud.clear()
+            await q.answer()
+            broadcast(uid, chat, msg)
+            return await reply(update, t("bc_started", n=n), edit=True)
         if parts[1] == "credit":
             ud.clear()
             ud.update(flow="credit")
@@ -1078,6 +1226,8 @@ def build_bot_application(with_updater: bool):
     application.add_handler(CallbackQueryHandler(on_captcha, pattern=r"^cap:"))
     application.add_handler(CallbackQueryHandler(on_button))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    application.add_handler(MessageHandler((filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.Document.ALL
+                                            | filters.VOICE | filters.AUDIO) & ~filters.COMMAND, on_media))
     application.add_error_handler(on_error)
     return application
 

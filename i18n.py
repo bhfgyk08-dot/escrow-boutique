@@ -5,6 +5,26 @@ T = {
         # Boutons du menu
         "b_new": "🤝 Nouvelle transaction", "b_list": "📋 Mes transactions", "b_bal": "💰 Mon solde",
         "b_wd": "💸 Retirer", "b_help": "❓ Aide", "b_lang": "🌐 Langue", "b_admin": "⚙️ Admin",
+        "b_ref": "👥 Parrainage",
+        "ref": "👥 <b>Parrainage</b>\n\nInvite tes contacts avec ton lien personnel :\n<code>{link}</code>\n\n"
+               "🎁 Tu gagnes <b>{bonus}</b> sur ton solde pour chaque filleul qui termine sa première transaction "
+               "escrow d'au moins {min}.\n\n👥 Filleuls inscrits : <b>{n}</b>\n✅ Filleuls récompensés : <b>{paid}</b>\n"
+               "💰 Gains du parrainage : <b>{earned}</b>",
+        "ref_share": "🔒 {name} : achète et vends en toute sécurité sur Telegram, l'argent reste bloqué jusqu'à la livraison.",
+        "k_share": "📤 Partager mon lien",
+        "n_ref_joined": "👥 Nouveau filleul : {who} a rejoint le bot avec ton lien.\n🎁 Tu recevras {amt} dès qu'il "
+                        "terminera sa première transaction d'au moins {min}.",
+        "n_ref_reward": "🎁 Bonus de parrainage : <b>+{amt}</b> sur ton solde, grâce à {who} qui a terminé sa première transaction.",
+        "tx_parrainage": "Bonus de parrainage",
+        "k_bc": "📢 Message à tous",
+        "bc_ask": "📢 <b>Message à tous les utilisateurs</b>\n\nEnvoie maintenant le message à diffuser : texte, photo "
+                  "(avec légende), vidéo ou fichier. Il sera envoyé tel quel.\n/annuler pour arrêter.",
+        "bc_confirm": "👆 Ce message sera envoyé à <b>{n}</b> utilisateur(s). On envoie ?",
+        "k_bc_send": "✅ Envoyer à {n} utilisateur(s)",
+        "bc_started": "📢 Envoi en cours à {n} utilisateur(s)… Tu recevras un résumé à la fin.",
+        "bc_done": "📢 <b>Diffusion terminée</b>\n✅ Reçu : {ok}\n🚫 Non reçu (bot bloqué ou compte supprimé) : {fail}",
+        "bc_cancelled": "Diffusion annulée.",
+        "bc_expired": "Cette diffusion a expiré, recommence.",
         # Langue
         "lang_ask": "🌐 Choisis ta langue / Choose your language",
         "lang_set": "✅ Langue : Français",
@@ -167,6 +187,7 @@ T = {
                 "• Problème ? « Ouvrir un litige » : l'admin décide.\n"
                 "• <b>Mon solde</b> : voir ton solde et comment recharger.\n"
                 "• <b>Retirer</b> : demander l'envoi de ton argent (USDT).\n"
+                "• <b>👥 Parrainage</b> : ton lien pour inviter tes contacts et gagner un bonus.\n"
                 "• <b>🌐 Langue</b> : passer en anglais.\n\n"
                 "Commandes : /start (menu), /annuler (arrêter une saisie), /langue",
         # Administration
@@ -174,7 +195,7 @@ T = {
                "🔒 Bloqué en escrow : {held} ({heldn} transaction(s))\n"
                "✅ Escrows terminés : {done} · commissions : {fees}\n"
                "💰 Total des soldes clients : {total}\n"
-               "⚖️ Litiges ouverts : {disp}\n💸 Retraits à payer : {wdn} ({wds})\n\n"
+               "⚖️ Litiges ouverts : {disp}\n💸 Retraits à payer : {wdn} ({wds})\n👥 Filleuls récompensés : {refs}\n\n"
                "Recharger un client : bouton ci-dessous, ou <code>/credit @pseudo montant</code>",
         "adm_credit_ask": "➕ <b>Recharger un client</b>\nEnvoie : <code>@pseudo montant</code> "
                           "(ex. <code>@jean 50</code>) ou <code>ID montant</code>. /annuler pour arrêter.",
@@ -207,6 +228,26 @@ T = {
     "en": {
         "b_new": "🤝 New deal", "b_list": "📋 My deals", "b_bal": "💰 My balance",
         "b_wd": "💸 Withdraw", "b_help": "❓ Help", "b_lang": "🌐 Language", "b_admin": "⚙️ Admin",
+        "b_ref": "👥 Referral",
+        "ref": "👥 <b>Referral program</b>\n\nInvite your contacts with your personal link:\n<code>{link}</code>\n\n"
+               "🎁 You earn <b>{bonus}</b> on your balance for each referred user who completes their first escrow "
+               "deal of at least {min}.\n\n👥 Referred users: <b>{n}</b>\n✅ Rewarded referrals: <b>{paid}</b>\n"
+               "💰 Referral earnings: <b>{earned}</b>",
+        "ref_share": "🔒 {name}: buy and sell safely on Telegram, the money stays locked until delivery.",
+        "k_share": "📤 Share my link",
+        "n_ref_joined": "👥 New referral: {who} joined the bot with your link.\n🎁 You'll receive {amt} as soon as they "
+                        "complete their first deal of at least {min}.",
+        "n_ref_reward": "🎁 Referral bonus: <b>+{amt}</b> on your balance, thanks to {who} who completed their first deal.",
+        "tx_parrainage": "Referral bonus",
+        "k_bc": "📢 Message everyone",
+        "bc_ask": "📢 <b>Message all users</b>\n\nNow send the message to broadcast: text, photo (with caption), "
+                  "video or file. It will be sent as is.\n/cancel to stop.",
+        "bc_confirm": "👆 This message will be sent to <b>{n}</b> user(s). Send it?",
+        "k_bc_send": "✅ Send to {n} user(s)",
+        "bc_started": "📢 Sending to {n} user(s)… You'll get a summary at the end.",
+        "bc_done": "📢 <b>Broadcast finished</b>\n✅ Delivered: {ok}\n🚫 Not delivered (bot blocked or account deleted): {fail}",
+        "bc_cancelled": "Broadcast cancelled.",
+        "bc_expired": "This broadcast has expired, start again.",
         "lang_ask": "🌐 Choose your language / Choisis ta langue",
         "lang_set": "✅ Language: English",
         "role_acheteur": "buyer", "role_vendeur": "seller",
@@ -353,13 +394,14 @@ T = {
                 "• A problem? “Open a dispute”: the admin decides.\n"
                 "• <b>My balance</b>: see your balance and how to top up.\n"
                 "• <b>Withdraw</b>: request your money to be sent (USDT).\n"
+                "• <b>👥 Referral</b>: your link to invite contacts and earn a bonus.\n"
                 "• <b>🌐 Language</b>: switch to French.\n\n"
                 "Commands: /start (menu), /cancel (stop an entry), /language",
         "adm": "⚙️ <b>Administration</b>\n\n👥 Users: {users}\n"
                "🔒 Locked in escrow: {held} ({heldn} deal(s))\n"
                "✅ Completed escrows: {done} · fees: {fees}\n"
                "💰 Total client balances: {total}\n"
-               "⚖️ Open disputes: {disp}\n💸 Withdrawals to pay: {wdn} ({wds})\n\n"
+               "⚖️ Open disputes: {disp}\n💸 Withdrawals to pay: {wdn} ({wds})\n👥 Rewarded referrals: {refs}\n\n"
                "Top up a client: button below, or <code>/credit @username amount</code>",
         "adm_credit_ask": "➕ <b>Top up a client</b>\nSend: <code>@username amount</code> "
                           "(e.g. <code>@john 50</code>) or <code>ID amount</code>. /cancel to stop.",
