@@ -41,6 +41,7 @@ app = Flask(__name__, static_folder="static", template_folder="templates")
 app.secret_key = SECRET_KEY
 
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)  # sinon le jeton du bot apparaît dans les logs
 logger = logging.getLogger(__name__)
 
 def tg_send(chat_id, text):
@@ -1099,29 +1100,102 @@ async def bot_credit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
 
-def run_bot():
-    """Lance le bot Telegram dans un thread séparé (avec sa propre boucle asyncio)."""
+def build_bot_application(with_updater: bool):
+    b = (Application.builder().token(BOT_TOKEN)
+         .connect_timeout(20).read_timeout(30).write_timeout(30).pool_timeout(30))
+    b = b.get_updates_read_timeout(40) if with_updater else b.updater(None)
+    application = b.build()
+    application.add_handler(CommandHandler("start", bot_start))
+    application.add_handler(CommandHandler("profil", bot_start))
+    application.add_handler(CommandHandler("credit", bot_credit))
+    application.add_handler(CommandHandler("remise", bot_discount))
+    application.add_handler(CallbackQueryHandler(bot_captcha_answer, pattern=r"^cap:"))
+
+    async def on_error(update, context):
+        logger.error(f"Erreur bot : {context.error!r}")
+    application.add_error_handler(on_error)
+    return application
+
+def run_bot_polling():
+    """Mode local (pas d'URL https) : le bot interroge Telegram en boucle."""
     import asyncio, time
     delay = 5
-    while True:  # relance automatique si Telegram ne répond pas (réseau, redémarrage...)
+    while True:
         try:
             asyncio.set_event_loop(asyncio.new_event_loop())
-            application = (Application.builder().token(BOT_TOKEN)
-                           .connect_timeout(20).read_timeout(30).write_timeout(30).pool_timeout(30)
-                           .get_updates_read_timeout(40).build())
-            application.add_handler(CommandHandler("start", bot_start))
-            application.add_handler(CommandHandler("profil", bot_start))
-            application.add_handler(CommandHandler("credit", bot_credit))
-            application.add_handler(CommandHandler("remise", bot_discount))
-            application.add_handler(CallbackQueryHandler(bot_captcha_answer, pattern=r"^cap:"))
-            logger.info("🤖 Bot en écoute")
-            application.run_polling(allowed_updates=Update.ALL_TYPES, stop_signals=None,
-                                    drop_pending_updates=False, close_loop=True)
+            logger.info("🤖 Bot en écoute (polling)")
+            build_bot_application(True).run_polling(
+                allowed_updates=Update.ALL_TYPES, stop_signals=None, close_loop=True)
             delay = 5
         except Exception as e:
             logger.error(f"Bot arrêté ({e!r}), nouvel essai dans {delay}s")
         time.sleep(delay)
         delay = min(delay * 2, 120)
+
+# ─── Mode webhook (production) ───────────────────────────────────
+# Telegram envoie chaque message à l'URL du site : pas de boucle qui peut se bloquer,
+# et un message réveille le site s'il est en veille.
+import asyncio
+import hashlib
+import time as _time
+
+USE_WEBHOOK = WEBAPP_URL.startswith("https://")
+WEBHOOK_PATH = "/tg/" + hashlib.sha256(("path" + BOT_TOKEN).encode()).hexdigest()[:32]
+WEBHOOK_SECRET = hashlib.sha256(("secret" + BOT_TOKEN).encode()).hexdigest()[:48]
+_bot = {"pid": None, "app": None, "loop": None, "ready": threading.Event()}
+_bot_lock = threading.Lock()
+
+def _bot_loop_thread(ready: threading.Event):
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    delay = 5
+    while True:
+        try:
+            application = build_bot_application(False)
+            loop.run_until_complete(application.initialize())
+            loop.run_until_complete(application.start())
+            loop.run_until_complete(application.bot.set_webhook(
+                url=WEBAPP_URL.rstrip("/") + WEBHOOK_PATH, secret_token=WEBHOOK_SECRET,
+                allowed_updates=Update.ALL_TYPES))
+            _bot["app"], _bot["loop"] = application, loop
+            ready.set()
+            logger.info("🤖 Bot prêt (webhook)")
+            break
+        except Exception as e:
+            logger.error(f"Démarrage du bot impossible ({e!r}), nouvel essai dans {delay}s")
+            _time.sleep(delay)
+            delay = min(delay * 2, 120)
+    loop.run_forever()
+
+def ensure_bot():
+    """Démarre la boucle du bot dans CE processus (une seule fois par processus)."""
+    if not BOT_TOKEN or _bot["pid"] == os.getpid():
+        return
+    with _bot_lock:
+        if _bot["pid"] == os.getpid():
+            return
+        ev = threading.Event()
+        _bot.update(pid=os.getpid(), app=None, loop=None, ready=ev)
+        threading.Thread(target=_bot_loop_thread, args=(ev,), daemon=True).start()
+
+@app.route(WEBHOOK_PATH, methods=["POST"])
+def telegram_webhook():
+    if request.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
+        return "forbidden", 403
+    ensure_bot()
+    if not _bot["ready"].wait(45):
+        return "not ready", 503  # Telegram renverra le message un peu plus tard
+    upd = Update.de_json(request.get_json(force=True), _bot["app"].bot)
+    fut = asyncio.run_coroutine_threadsafe(_bot["app"].process_update(upd), _bot["loop"])
+    try:
+        fut.result(timeout=55)
+    except Exception as e:
+        logger.error(f"Traitement du message échoué : {e!r}")
+    return "ok"
+
+@app.route("/health")
+def health():
+    return jsonify({"ok": True, "bot_ready": _bot["ready"].is_set(), "mode": "webhook" if USE_WEBHOOK else "polling"})
 
 # ─── Démarrage (fonctionne avec gunicorn ET python app.py) ───────
 
@@ -1133,11 +1207,12 @@ def start_background():
         return
     _started = True
     init_db()
-    if BOT_TOKEN:
-        threading.Thread(target=run_bot, daemon=True).start()
-        logger.info("🤖 Bot Telegram démarré")
-    else:
+    if not BOT_TOKEN:
         logger.warning("BOT_TOKEN absent : bot non démarré")
+    elif USE_WEBHOOK:
+        ensure_bot()
+    else:
+        threading.Thread(target=run_bot_polling, daemon=True).start()
 
 start_background()
 
